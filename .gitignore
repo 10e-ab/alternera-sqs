@@ -1,0 +1,9 @@
+/_build/
+/deps/
+/doc/
+/cover/
+/mix.lock
+*.ez
+erl_crash.dump
+/tmp/
+/*.tar

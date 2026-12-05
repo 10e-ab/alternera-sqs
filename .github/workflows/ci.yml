@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  MIX_ENV: test
+  # Schedulers otherwise busy-wait between tests, as in Alternera's CI.
+  ELIXIR_ERL_OPTIONS: "+sbwt none +sbwtdcpu none +sbwtdio none"
+
+jobs:
+  # The package's own tests: the signer against the AWS SigV4 vectors, the
+  # contract and the calls with the SDK's kit, no proxy around. The tests
+  # tagged `elasticmq` run too, against a real ElasticMQ.
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    services:
+      elasticmq:
+        image: softwaremill/elasticmq-native
+        ports:
+          - 9324:9324
+    steps:
+    - uses: actions/checkout@v5
+    - uses: erlef/setup-beam@v1
+      with:
+        otp-version: "29.1.2"
+        elixir-version: "1.20.4-otp-29"
+    - uses: actions/cache@v4
+      with:
+        path: |
+          deps
+          _build
+        key: ${{ runner.os }}-mix-${{ hashFiles('mix.exs') }}
+    - run: mix deps.get
+    - run: mix compile --warnings-as-errors
+    - run: mix format --check-formatted
+    - name: Wait for ElasticMQ
+      run: |
+        for _ in $(seq 1 30); do
+          curl -fs -o /dev/null "http://127.0.0.1:9324/?Action=ListQueues" && exit 0
+          sleep 1
+        done
+        echo "ElasticMQ did not come up"; exit 1
+    - run: mix test --warnings-as-errors --include elasticmq
+
+  # Sobelow at the gate Alternera's CI kept for the package before it moved
+  # here: medium threshold, failing on a high finding.
+  sobelow:
+    name: Sobelow
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v5
+    - uses: erlef/setup-beam@v1
+      with:
+        otp-version: "29.1.2"
+        elixir-version: "1.20.4-otp-29"
+    - run: mix archive.install hex sobelow --force
+    - run: mix sobelow --threshold medium --exit=high --skip -i Config.CSP,Config.HTTPS --compact
+
+  # What `mix hex.build` would publish: catches missing files or metadata
+  # before a release.
+  package:
+    name: Hex package
+    runs-on: ubuntu-latest
+    env:
+      MIX_ENV: dev
+    steps:
+    - uses: actions/checkout@v5
+    - uses: erlef/setup-beam@v1
+      with:
+        otp-version: "29.1.2"
+        elixir-version: "1.20.4-otp-29"
+    - run: mix deps.get
+    - name: Build the package
+      run: |
+        mix hex.build --output /tmp/package.tar
+        tar -xOf /tmp/package.tar metadata.config | grep -q 'Apache-2.0' || { echo "not Apache-2.0"; exit 1; }
+        for file in LICENSE NOTICE docs/sqs.md docs/guide.md; do
+          tar -xOf /tmp/package.tar contents.tar.gz | tar -tz | grep -qx "$file" || { echo "ships no $file"; exit 1; }
+        done
