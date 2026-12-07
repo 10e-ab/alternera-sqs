@@ -4,23 +4,26 @@ an Amazon SQS queue (or any service that speaks SQS's JSON protocol).
 "queue_url" is the queue's URL (https://sqs.<region>.amazonaws.com/<account>/<queue>).
 The calls are signed with AWS Signature Version 4: "access_key_id" (often a
 {{VAR}}) and "secret_access_key", which is exactly one tenant secret
-reference, "{{secret.AWS_SECRET_ACCESS_KEY}}", never the key itself.
+reference, "{{secret.AWS_SECRET_ACCESS_KEY}}", never the key itself;
+temporary credentials (STS, an assumed role) add "session_token", one
+secret reference too ("{{secret.AWS_SESSION_TOKEN}}").
 "region" is taken from an AWS queue URL's host when left out and is needed
-for any other URL. The three are usually set once by a configuration step's
+for any other URL. These are usually set once by a configuration step's
 plugins key (plugins: {sqs: {...}}). "proxy_user_id" is a granted proxy
 user: the calls go out as that user.
 
 send sends "source" (the side's body when left out) as one message, with
 "attributes" ([{name, value}], String attributes, at most 10), optional
 "message_group_id" and "deduplication_id" (FIFO queues) and
-"delay_seconds"; outputs message_id and status.
+"delay_s" (0 to 900); outputs message_id and status.
 
 receive long-polls ("wait_time_s" 0 to 20, default 20, "max_messages" 1 to
 10, optional "visibility_timeout_s") and outputs "messages" (each
 {message_id, receipt_handle, body, json when the body is JSON, attributes,
 system_attributes, receive_count}), "message" (the first) and "count". A
 queue consumer is best a source trigger ("source": "sqs",
-"source_settings" {queue_url, region, access_key_id, secret_access_key}):
+"source_settings" {queue_url, region, access_key_id, secret_access_key,
+session_token}):
 it runs the pipeline once per message (body as the request body, the
 rest as json input "message") and deletes
 it on a 2xx; that pipeline has no sqs step. Done by hand, a consumer is a

@@ -3,9 +3,10 @@
 [![CI](https://github.com/10e-ab/alternera-sqs/actions/workflows/ci.yml/badge.svg)](https://github.com/10e-ab/alternera-sqs/actions/workflows/ci.yml)
 
 The Amazon SQS plugin for [Alternera](https://github.com/10e-ab/alternera)
-pipelines: a step sends a message to an SQS queue, or receives, deletes or
-releases messages, in SQS's JSON protocol, each call signed with AWS
-Signature Version 4. Receiving runs from a message trigger (`Sqs.Source`,
+pipelines: a step sends a message to an SQS queue, receives, deletes or
+releases messages, or reads the queue's message counts, in SQS's JSON
+protocol, each call signed with AWS Signature Version 4 (with a session
+token for temporary credentials). Receiving runs from a message trigger (`Sqs.Source`,
 an SQS queue as a message source), or from a pipeline a continuous trigger
 runs. It works with any service that speaks SQS's JSON protocol.
 

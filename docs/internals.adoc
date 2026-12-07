@@ -15,28 +15,44 @@ Source triggers) are there.
 This package holds the SQS step plugin
 (`Plugins.Sqs`), the calls it makes in SQS's JSON protocol
 (`Sqs.Client`), the request signer (`Sqs.SigV4`) and its editor
-(`Sqs.Editor`, a LiveComponent on the editor contract). It depends on the
+(`Sqs.Editor`, a LiveComponent on the editor contract's base, `use
+Alternera.Plugin.Editor`, that shows a save's errors keyed at their
+fields and draws its number fields with `Plugin.Editor.Default.field/1`). It depends on the
 SDK, the editor contract and Jason, and calls nothing of the proxy: the
 call goes through `Provisional.Outbound`, the secret through
 `Plugin.Secret.reveal/3`.
 
 An `sqs` step is a `call/3` plugin (the plugin SDK chapter of Alternera's plugins book), `use
-Alternera.Plugin` with `directional`, `stoppable`, `run_in_task` and
-`exchange`, and `side_effect?/0` true. Its `"operation"` is one of
-`send`, `receive`, `delete`, `release` and `counts`; `init/1` refuses a key that
-belongs to another operation (`operation_keys/1`), so a step carries only
-what it uses, and parses its To rows against `operation_outputs/1`, the
-outputs its operation produces, so a row that would write nothing (a
-send's `messages`) is refused; the editor offers only those outputs and drops the other rows
-when the operation is switched. `region`, `access_key_id` and `secret_access_key` are the
-step's only `configurable` fields: a Configuration step's `plugins.sqs`
-fills them, and `init/1` accepts each empty. A literal `queue_url` is
+Alternera.Plugin` with `directional`, `stoppable`, `run_in_task`,
+`exchange` and `settings: :cast`, and `side_effect?/0` true. Its settings
+are checked by the SDK against `settings_schema/0` and `settings_rules/0`
+(`Plugin.Settings.cast/3`: types, enums, ranges, lengths, defaults, the
+direction, which takes `answer` as well, the Body location, the To list,
+and that a release takes `visibility_timeout_s` or `delay`, not both),
+every error at once; `use` generates `init/1` and `load/1`, and
+`settings_opts/1` checks what the schema cannot say, each error a
+`Plugin.SettingError` keyed at its field, and builds the opts. Its
+`"operation"` is one of `send`, `receive`, `delete`, `release` and
+`counts`; `settings_opts/1` refuses a key that belongs to another
+operation (`operation_keys/1`), so a step carries only what it uses, and
+a To row of an output its operation does not produce
+(`operation_outputs/1`), which would write nothing (a send's
+`messages`); the editor offers only those outputs and drops the other rows
+when the operation is switched. `region`, `access_key_id`,
+`secret_access_key` and `session_token` are the step's only
+`configurable` fields: a Configuration step's `plugins.sqs` fills them,
+and the schema accepts each empty. A literal `queue_url` is
 checked by `Client.check_queue_url/1` (http or https, a host, a path, no
 query or fragment); one holding a reference is checked when it is
-resolved. `proxy_user_id` is a UUID, the proxy user the call goes out
+resolved; so is a literal `region`, a secret reference
+(`Plugin.Secret.reference?/1`), a release's literal `delay`, a FIFO
+queue's refusal of `delay_s`, the receipt handle a delete or release
+needs, and the attribute rows (a blank one the editor just added is left
+out, one with a value and no name or a name given twice refused).
+`proxy_user_id` is a UUID, the proxy user the call goes out
 as. The numeric fields are checked against `range/1`: `max_messages` 1
 to 10, `wait_time_s` 0 to 20, `visibility_timeout_s` 0 to 43200,
-`delay_seconds` 0 to 900, SQS's own limits. A send without `source` reads
+`delay_s` 0 to 900, SQS's own limits. A send without `source` reads
 its side's own body (`Location.own_body(Location.phase_side(dir))`),
 which `signature/2` adds as a read so that the step runs in the body
 phase.
@@ -55,6 +71,16 @@ one reference, stamped or not. When the call is signed,
 secret that cannot be read is `auth_failed` and nothing is sent. A dry
 run builds the call without signing it, so a preview reveals nothing.
 
+`session_token`, for temporary credentials (STS, an assumed role), is a
+second `reveal: true` field of the same kind, optional: `init/1` takes
+one reference or none, `Client.reveal_token/2` reveals it beside the
+secret (`auth_failed` when it cannot be read), and the call carries its
+value in `x-amz-security-token` (`SigV4.token_headers/1`), a signed
+header. `SigV4.authorization/2` raises when a signer's token is not
+among the request's headers, so a token is never signed away. Unlike the
+secret, the token is sent: the proxy's recording redacts `Authorization`
+only, so a recorded call shows the token header as sent.
+
 `call/3` defers while the step is provisional, returns
 `Client.would_call/3` on a dry run (`would_call` as `"<Action>
 <queue URL>"`, `as_proxy_user_id`, `fingerprint`, `call`; nothing is
@@ -67,7 +93,8 @@ AmazonSQS.<Action>`, and a JSON body that carries `QueueUrl`:
   of a value that is not a binary), `MessageAttributes` (each attribute
   a `String`; one whose value resolves to `""` is left out, since SQS
   refuses an empty value, and the field with it when none is left),
-  `MessageGroupId`, `MessageDeduplicationId` and `DelaySeconds`, each left
+  `MessageGroupId`, `MessageDeduplicationId` and `DelaySeconds`
+  (`delay_s`), each left
   out when the step has none. A FIFO queue (`Client.fifo?/1`: its name
   ends in `.fifo`) refuses a per-message `DelaySeconds`, so `init/1`
   refuses a delay with a literal FIFO queue URL, and a send whose resolved
@@ -80,11 +107,10 @@ AmazonSQS.<Action>`, and a JSON body that carries `QueueUrl`:
 * delete: `DeleteMessage` with `ReceiptHandle`.
 * release: `ChangeMessageVisibility` with `ReceiptHandle` and
   `VisibilityTimeout`: `visibility_timeout_s` (default 0), or `delay`, a
-  template resolved at the call and parsed by `Client.delay_seconds/1`
+  template resolved at the call and parsed by `Client.release_delay/1`
   into whole seconds within `visibility_timeout_s`'s range (else
   `invalid_config`, whose message names no value: the resolved one can
-  hold message data). A pipeline compiled before `delay` existed embeds
-  opts without the key and runs on its `visibility_timeout_s`. `init/1` refuses the two together and checks a
+  hold message data). `init/1` refuses the two together and checks a
   `delay` that holds no template the same way. The editor shows one box
   for both and stores a whole number as `visibility_timeout_s`, anything
   else as `delay`.
@@ -102,7 +128,8 @@ queue URL's host names: `sqs.<region>.amazonaws.com`,
 none, the call is `invalid_config`. `SigV4.authorization/2` signs the
 `content-type`, `host` (the URL's host, in brackets when it is an IPv6
 address, as in the endpoint, its port only when it is not the scheme's
-own), `x-amz-date` and `x-amz-target` headers and the body for
+own), `x-amz-date` and `x-amz-target` headers (and
+`x-amz-security-token` with a session token) and the body for
 the service `sqs`, as the AWS SigV4 test suite's vectors check
 (`sig_v4_test.exs`). The `host` header is signed but not set: the call's
 URL gives it. A forward pipeline of the proxy user that changes a signed
@@ -139,13 +166,18 @@ a pipeline trigger counts as an empty run
 (Pipeline triggers in Alternera's internals guide). With `delete:
 immediate` the step deletes the batch at once with `DeleteMessageBatch`,
 one entry per message, its `Id` the message's place in the batch.
-`Client.settle_deletes/4` reads the answer: when every entry is
-`Successful` the step outputs the batch; when some are `Failed` it logs a
-warning and outputs only the deleted messages, the summary carrying
-`deleted` and `delete_refused` (the refused ones come again after their
-visibility timeout; a `Failed` entry without an `Id` is still counted
-as refused); when every one is `Failed` the step is `sqs_failure`, and a
-non-2xx answer `http_status`.
+`Client.settle_deletes/4` reads the answer by the source's rule: a
+message is deleted only when `Successful` names its `Id` and `Failed`
+does not, the `Id`s compared as text (`Client.batch_successes/1`,
+`Client.batch_failures/1`). When every message is deleted the step
+outputs the batch; when some are not it logs a warning and outputs only
+the deleted messages, the summary carrying `deleted`, and
+`delete_refused` (the `Failed` entries, one without an `Id` among them)
+and `delete_unconfirmed` (messages named neither way) when not 0; the
+others come again after their visibility timeout. When none is deleted
+the step is `sqs_failure` if SQS refused some, else `invalid_response`
+(an answer that names none of them, `{}` among them), and a non-2xx
+answer `http_status`.
 
 The summary carries `operation`, `action`, `queue_url`, `status`,
 `calls`, `outbound_us` and `fingerprint`; `record` is built only when the
@@ -160,18 +192,30 @@ and the long poll is what keeps an idle consumer from spinning.
 The queue is also a message source (`Provisional.Source`), which a message
 trigger reads (Source triggers in Alternera's internals guide):
 `Sqs.source/0` names `Sqs.Source`. Its settings are `queue_url`,
-`region`, `access_key_id` and `secret_access_key` (`reveal: true`), all
-but the region required, since no Configuration step runs for a source;
-as stored, `source_init/1` lets a `{{NAME}}` through in the URL and
-leaves the region's check for `open/2`. Its capabilities are SQS's own:
-a batch of 10, a wait of 20 000 ms, a hold of 43 200 000 ms, and
-`extend_hold`. `open/2` checks the filled URL, settles the region
-(`Client.settle_region/2`) and reveals the secret
-(`Client.reveal_secret/2`), the step's own helpers, and keeps them with the context as the session; it opens no
-connection, so `close/2` has nothing to do. Its calls go through the
-same `Outbound.call/3` as the step's, as the context's proxy user with
-`redact_credentials?: true`, built and read by `Client.signed_request/3`
-and `Client.answer/2`:
+`region`, `access_key_id`, `secret_access_key` and the optional
+`session_token` (both `reveal: true`), all but the region and the token
+required, since no Configuration step runs for a source.
+`source_init/1` checks them with `Plugin.Settings.cast_schema/3` over
+`source_schema/0` (no Configuration step, so every required field is),
+then the URL, the region and the references by hand; as stored, it lets
+a `{{NAME}}` through in the URL and leaves the region's check for
+`open/2`. Its capabilities are SQS's own: a batch of
+10, a wait of 20 000 ms, a hold of 43 200 000 ms, and `extend_hold`.
+`open/2` refuses, `invalid_config`, a queue URL, access key id or region
+that still holds a `{{` once the proxy has filled the tenant variables
+(a variable the tenant does not have, which would otherwise be sent or
+signed as its text), checks the filled URL, settles the region
+(`Client.settle_region/2`) and reveals the secret and any token
+(`Client.reveal_secret/2`, `Client.reveal_token/2`, the step's own
+helpers) so that one the tenant lacks fails the open; the session keeps
+the settings and their references with the context, never a revealed
+value. Each call reveals the secret and the token again, so a rotated
+one takes at the next call; the access key id was filled at open, so
+temporary credentials whose key id changes take when the trigger is
+reopened. It opens no connection, so `close/2` has nothing to do. Its
+calls go through the same `Outbound.call/3` as the step's, as the
+context's proxy user with `redact_credentials?: true`, built and read by
+`Client.signed_request/3` and `Client.answer/2`:
 
 * `receive/4` is `ReceiveMessage` with `MaxNumberOfMessages` at most 10,
   `WaitTimeSeconds` the wait in whole seconds, at most 20,
@@ -231,7 +275,7 @@ Request step's.
 The package's tests check the signer against the vectors, the contract
 with the SDK's kit, the calls against stubs, and the editor's storing of
 what is typed, and the source with the SDK's source contract and its
-calls against a stub (`mix test`). Tagged
+calls (`extend/2` among them) against a stub (`mix test`). Tagged
 `elasticmq` and left out by default, `sqs_elasticmq_test.exs` runs send,
 receive, delete, release and counts, and the source's receive, ack,
 retry with a delay and a lapsed hold, against a real ElasticMQ, which speaks the

@@ -15,6 +15,7 @@ defmodule Alternera.Plugins.SqsSourceTest do
   @queue "https://sqs.eu-north-1.amazonaws.com/123456789012/orders"
   @endpoint "https://sqs.eu-north-1.amazonaws.com/"
   @secret "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"
+  @token "FQoGZXIvYXdzEXAMPLEsessiontoken//+abc=="
 
   @settings %{
     "queue_url" => @queue,
@@ -91,8 +92,13 @@ defmodule Alternera.Plugins.SqsSourceTest do
 
   defp body(call), do: Jason.decode!(call.body)
 
+  defp signature(call) do
+    {_name, authorization} = List.keyfind(call.headers, "authorization", 0)
+    authorization |> String.split("Signature=") |> List.last()
+  end
+
   # A session over a stub that tells the test of each call and answers with `answer`.
-  defp open(answer, settings \\ @settings) do
+  defp open(answer, settings \\ @settings, secrets \\ %{"AWS_SECRET" => @secret}) do
     test = self()
 
     PluginTest.stub_outbound(fn call, context, opts ->
@@ -102,8 +108,7 @@ defmodule Alternera.Plugins.SqsSourceTest do
 
     {:ok, opts} = Contract.init(Source, settings)
 
-    context =
-      PluginTest.source_context(Source, %{test_secrets: %{"AWS_SECRET" => @secret}})
+    context = PluginTest.source_context(Source, %{test_secrets: secrets})
 
     {:ok, session} = Source.open(opts, context)
     session
@@ -141,7 +146,7 @@ defmodule Alternera.Plugins.SqsSourceTest do
 
       assert {:ok, %{region: nil}} = Contract.init(Source, Map.put(@settings, "region", "  "))
       assert {:error, [message]} = Contract.init(Source, Map.put(@settings, "region", 7))
-      assert message =~ "region is text"
+      assert message =~ "region must be text"
     end
 
     test "the secret is one tenant secret reference, never the key" do
@@ -156,6 +161,43 @@ defmodule Alternera.Plugins.SqsSourceTest do
 
       assert {:error, "auth_failed", _message} =
                Source.open(opts, PluginTest.source_context(Source))
+    end
+
+    test "a tenant variable left unset at open fails it, not signed as its text" do
+      context = PluginTest.source_context(Source, %{test_secrets: %{"AWS_SECRET" => @secret}})
+
+      for {key, value} <- [
+            {"access_key_id", "{{AWS_ACCESS_KEY_ID}}"},
+            {"region", "{{AWS_REGION}}"}
+          ] do
+        {:ok, opts} = Contract.init(Source, Map.put(@settings, key, value))
+
+        assert {:error, "invalid_config", message} = Source.open(opts, context)
+        assert message =~ "#{key} holds a tenant variable that is not set"
+      end
+    end
+
+    test "the session token is optional, one tenant secret reference" do
+      assert {:ok, %{session_token: nil}} = Contract.init(Source, @settings)
+
+      assert {:ok, %{session_token: "{{secret.AWS_TOKEN}}"}} =
+               Contract.init(Source, Map.put(@settings, "session_token", "{{secret.AWS_TOKEN}}"))
+
+      assert {:error, [message]} =
+               Contract.init(Source, Map.put(@settings, "session_token", @token))
+
+      assert message =~ "session_token is one tenant secret reference"
+
+      assert %{reveal: true, required: false} =
+               Enum.find(Source.source_schema(), &(&1.key == "session_token"))
+
+      # One the tenant does not have fails the open.
+      {:ok, opts} =
+        Contract.init(Source, Map.put(@settings, "session_token", "{{secret.AWS_TOKEN}}"))
+
+      context = PluginTest.source_context(Source, %{test_secrets: %{"AWS_SECRET" => @secret}})
+      assert {:error, "auth_failed", message} = Source.open(opts, context)
+      assert message =~ "session token"
     end
 
     test "SQS's own limits are its capabilities" do
@@ -194,6 +236,37 @@ defmodule Alternera.Plugins.SqsSourceTest do
       assert opts[:as] == {:proxy_user, context.proxy_user_id}
       assert opts[:redact_credentials?] == true
       assert opts[:timeout_ms] == 25_000
+    end
+
+    test "sends and signs the session token" do
+      settings = Map.put(@settings, "session_token", "{{secret.AWS_TOKEN}}")
+      secrets = %{"AWS_SECRET" => @secret, "AWS_TOKEN" => @token}
+      session = open(fn _action, _call -> answer(200, %{}) end, settings, secrets)
+
+      assert Source.receive(session, 1, 0, 30_000) == {:ok, []}
+      assert_receive {:called, "ReceiveMessage", _body, call, _context, _opts}
+      assert {_name, @token} = List.keyfind(call.headers, "x-amz-security-token", 0)
+      {_name, authorization} = List.keyfind(call.headers, "authorization", 0)
+      assert authorization =~ "SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;"
+    end
+
+    test "reveals the secrets for each call, so a rotated one takes without a reopen" do
+      session = open(fn _action, _call -> answer(200, %{}) end)
+      assert Source.receive(session, 1, 0, 30_000) == {:ok, []}
+      assert_receive {:called, _action, _body, first, _context, _opts}
+
+      rotated = put_in(session.context.test_secrets, %{"AWS_SECRET" => "rotated-secret"})
+      assert Source.receive(rotated, 1, 0, 30_000) == {:ok, []}
+      assert_receive {:called, _action, _body, second, _context, _opts}
+
+      refute signature(first) == signature(second)
+      # The session keeps the reference, never the value.
+      refute inspect(session.target) =~ @secret
+      assert session.target.secret_access_key == "{{secret.AWS_SECRET}}"
+
+      # A secret gone from the tenant fails the call, auth_failed.
+      gone = put_in(session.context.test_secrets, %{})
+      assert {:error, "auth_failed", _message} = Source.receive(gone, 1, 0, 30_000)
     end
 
     test "makes each message the contract's, its Binary attributes left out" do
@@ -281,6 +354,42 @@ defmodule Alternera.Plugins.SqsSourceTest do
       assert {:ok,
               [{"h1", {:error, "timeout", "no answer"}}, {"h2", {:error, "timeout", "no answer"}}]} =
                Source.settle(session, [{"h1", :ack}, {"h2", {:retry, 1_000}}])
+    end
+  end
+
+  describe "extend/2" do
+    test "lengthens each hold with a visibility change, in seconds rounded up, ten a call" do
+      session = open(fn action, call -> answer(200, all_successful(action, call)) end)
+      holds = for n <- 1..11, do: {"h#{n}", 30_001}
+
+      assert {:ok, answers} = Source.extend(session, holds)
+      assert answers == Enum.map(holds, fn {handle, _hold} -> {handle, :ok} end)
+
+      assert_receive {:called, "ChangeMessageVisibilityBatch", %{"Entries" => first}, _c, _x, _o}
+      assert_receive {:called, "ChangeMessageVisibilityBatch", %{"Entries" => second}, _c, _x, _o}
+      assert {length(first), length(second)} == {10, 1}
+
+      assert %{"Id" => "0", "ReceiptHandle" => "h1", "VisibilityTimeout" => 31} = hd(first)
+      assert Enum.all?(first ++ second, &(&1["VisibilityTimeout"] == 31))
+    end
+
+    test "a handle SQS refuses, or does not name, is not extended" do
+      session =
+        open(fn _action, _call ->
+          answer(200, %{
+            "Successful" => [%{"Id" => "0"}],
+            "Failed" => [%{"Id" => 1, "Code" => "MessageNotInflight", "Message" => "gone"}]
+          })
+        end)
+
+      assert {:ok,
+              [
+                {"h1", :ok},
+                {"h2", {:error, "sqs_failure", refused}},
+                {"h3", {:error, "invalid_response", _unnamed}}
+              ]} = Source.extend(session, [{"h1", 1_000}, {"h2", 1_000}, {"h3", 1_000}])
+
+      assert refused =~ "MessageNotInflight: gone"
     end
   end
 
