@@ -225,6 +225,45 @@ defmodule Alternera.Plugins.SqsContractTest do
     end
   end
 
+  describe "a lenient load" do
+    test "resolves a kept attribute at its stored row, past a row it left out" do
+      stub(fn _call -> answer(200, ~s({"MessageId":"m-1"})) end)
+
+      settings =
+        settings("send", %{
+          "attributes" => [
+            %{"name" => String.duplicate("n", 257), "value" => "dropped"},
+            %{"name" => "origin", "value" => "${method}"}
+          ]
+        })
+
+      assert {:ok, %{attributes: [{"origin", "${method}", 1}]}, [_skipped]} = Sqs.load(settings)
+
+      step = PluginTest.step!(Sqs, settings)
+
+      assert {:ok, _body, %{status: 200}, _result} =
+               PluginTest.run_step(step, :request_body, "hi", context(%{phase: :request_body}))
+
+      assert_received {:called, call, _opts}
+
+      assert %{"origin" => %{"DataType" => "String", "StringValue" => "GET"}} ==
+               Jason.decode!(call.body)["MessageAttributes"]
+    end
+
+    test "keys an error in a kept row at its stored index" do
+      settings =
+        settings("send", %{
+          "attributes" => [
+            %{"name" => String.duplicate("n", 257), "value" => "dropped"},
+            %{"name" => "a", "value" => "1"},
+            %{"name" => "a", "value" => "2"}
+          ]
+        })
+
+      assert {:error, ["attribute 3: a is named twice"]} = Sqs.load(settings)
+    end
+  end
+
   describe "signing" do
     test "a call is a signed JSON POST to the queue's origin" do
       stub(fn _call -> answer(200, ~s({"MessageId":"m-1","MD5OfMessageBody":"x"})) end)

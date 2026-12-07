@@ -202,7 +202,7 @@ defmodule Alternera.Plugins.Sqs do
   @impl true
   def settings_opts(%Settings{values: values, raw: raw} = settings) do
     operation = values["operation"]
-    attributes = attributes(values["attributes"] || [])
+    attributes = attributes(Settings.rows(settings, ["attributes"]))
 
     errors =
       List.flatten([
@@ -216,7 +216,7 @@ defmodule Alternera.Plugins.Sqs do
         delay(values["delay"], operation),
         fifo_delay(values, operation),
         attribute_errors(attributes),
-        own_outputs(settings.targets || [], operation)
+        own_outputs(settings, operation)
       ])
 
     case errors do
@@ -375,12 +375,12 @@ defmodule Alternera.Plugins.Sqs do
   defp fifo_delay(_values, _operation), do: []
 
   # Each attribute row as `{:ok, name, value, index}`, `index` its place in
-  # the stored list, which its value's template is resolved at, or
+  # the stored list (`Settings.rows/2`: a lenient load may have left a row
+  # out of `values`), which its value's template is resolved at, or
   # `{:error, error}`. A row with neither a name nor a value is one the
   # editor just added, and is left out.
   defp attributes(rows) do
     rows
-    |> Enum.with_index()
     |> Enum.reject(fn {row, _index} -> row["name"] == "" and row["value"] == "" end)
     |> Enum.map(fn
       {%{"name" => ""}, index} ->
@@ -410,11 +410,13 @@ defmodule Alternera.Plugins.Sqs do
     Enum.reverse(errors)
   end
 
-  # A To row of another operation's output would write nothing.
-  defp own_outputs(rows, operation) do
+  # A To row of another operation's output would write nothing. The parsed
+  # rows are the kept ones in order, named by their stored index.
+  defp own_outputs(%Settings{targets: rows} = settings, operation) do
     names = Enum.map(operation_outputs(operation), & &1.name)
+    indexes = Enum.map(Settings.rows(settings, ["targets"]), &elem(&1, 1))
 
-    for {%{output: output}, index} <- Enum.with_index(rows), output not in names do
+    for {%{output: output}, index} <- Enum.zip(rows || [], indexes), output not in names do
       SettingError.new(
         ["targets", index, "output"],
         "a #{operation} step has no output #{inspect(output)}: its outputs are #{Enum.join(names, ", ")}"
