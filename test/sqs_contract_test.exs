@@ -250,7 +250,7 @@ defmodule Alternera.Plugins.SqsContractTest do
                Jason.decode!(call.body)["MessageAttributes"]
     end
 
-    test "keys an error in a kept row at its stored index" do
+    test "skips a row the step's own checks refuse, at its stored index" do
       settings =
         settings("send", %{
           "attributes" => [
@@ -260,7 +260,33 @@ defmodule Alternera.Plugins.SqsContractTest do
           ]
         })
 
-      assert {:error, ["attribute 3: a is named twice"]} = Sqs.load(settings)
+      assert {:ok, %{attributes: [{"a", "1", 1}]}, skipped} = Sqs.load(settings)
+      assert "skipped: attribute 3: a is named twice" in skipped
+
+      # Saving stays strict.
+      assert {:error, ["attribute 1: name must be text of at most 256 bytes"]} =
+               Sqs.init(settings)
+
+      assert {:error, ["attribute 2: a is named twice"]} =
+               Sqs.init(%{settings | "attributes" => tl(settings["attributes"])})
+    end
+
+    test "skips a To row of another operation's output, keeping the next at its stored index" do
+      settings =
+        settings("receive", %{
+          "targets" => [
+            %{"output" => "message_id", "to" => %{"in" => "vars", "name" => "id"}},
+            %{"output" => "count", "to" => %{"in" => "vars", "name" => "n"}},
+            %{"output" => "waiting", "to" => %{"in" => "vars", "name" => "w"}}
+          ]
+        })
+
+      assert {:ok, %{targets: [%{output: "count"}]}, skipped} = Sqs.load(settings)
+
+      assert Enum.any?(skipped, &(&1 =~ ~r/To row 1: .*no output "message_id"/)),
+             inspect(skipped)
+
+      assert Enum.any?(skipped, &(&1 =~ ~r/To row 3: .*no output "waiting"/)), inspect(skipped)
     end
   end
 
