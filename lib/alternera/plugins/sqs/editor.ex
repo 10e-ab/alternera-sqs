@@ -3,15 +3,17 @@ defmodule Alternera.Plugins.Sqs.Editor do
   Editor for an SQS step's settings (`Alternera.Plugins.Sqs`), on the
   editor contract (`Alternera.Plugin.Editor`):
 
-    * **Operation**, a segmented Send / Receive / Delete / Release.
+    * **Operation**, a segmented Send / Receive / Delete / Release /
+      Counts.
       Switching drops the settings of the other operations, so the save
       never sees a key the new one does not take; Delete and Release start
       with the receipt handle of a For each's item
       (`${input.item.receipt_handle}`).
     * **Queue URL** and **Proxy user** (`granted_proxy_users`).
-    * **Region**, **Access key id** and **Secret access key**: blank
-      leaves them to a Configuration step (`Editor.ByMatch`); the secret is
-      a `{{secret.NAME}}` reference, typed as it is, with no template
+    * **Region**, **Access key id**, **Secret access key** and **Session
+      token** (temporary credentials only): blank leaves them to a
+      Configuration step (`Editor.ByMatch`); the secret and the token are
+      `{{secret.NAME}}` references, typed as they are, with no template
       suggestions.
     * Send: **Body** (`source`, `Editor.LocationPicker`, the side's body by
       default), **Message group id**, **Deduplication id**, **Delay** and
@@ -21,21 +23,31 @@ defmodule Alternera.Plugins.Sqs.Editor do
       trigger reads a queue without a receive step.
     * Delete and Release: **Receipt handle**; Release also **Visible
       again after**.
+    * Counts: no settings of its own; its outputs are the To rows'.
     * **To** (`targets`), the `TargetList` of the plugin's outputs.
 
-  A text field is stored trimmed and left out when blank, a number as an
+  The number fields (Batch size, Wait time, Visibility timeout, Delay) are
+  the schema's own, drawn by `Plugin.Editor.Default.field/1` and stored by
+  `Default.changed/4`; the others are drawn here, for their template
+  suggestions, From Configuration placeholders and segmented choices. A
+  text field is stored trimmed and left out when blank, a number as an
   integer when it is one and as typed otherwise, so the save refuses it by
-  name (`Plugin.Editor.put_text/3`, `put_number/3`). The settings go to the
-  pipeline editor with `Plugin.Editor.notify_step_settings_changed/2`.
-  """
-  use Phoenix.LiveComponent
-  require Logger
+  name (`Plugin.Editor.put_text/3`, `put_number/3`).
 
-  import Alternera.Plugin.Editor
+  On `use Alternera.Plugin.Editor`: its `update/2`, read-only guard,
+  unknown-event catch-all and `put_settings/2`. A save's errors come keyed
+  (`setting_errors`, `Plugin.SettingError`) and show under their field;
+  without keys (a host that passes none) the To list and the Body picker
+  fall back to the words in `errors`.
+  """
+  use Alternera.Plugin.Editor
+
   import Alternera.Plugin.Editor.SuggestInput, only: [suggest_input: 1]
 
   alias Alternera.Plugin.Editor.ByMatch
+  alias Alternera.Plugin.Editor.Default
   alias Alternera.Plugin.Editor.LocationPicker
+  alias Alternera.Plugin.Editor.RowErrors
   alias Alternera.Plugin.Editor.TargetList
   alias Alternera.Plugin.Editor.TemplateSuggestions
   alias Alternera.Plugins.Sqs
@@ -52,55 +64,40 @@ defmodule Alternera.Plugins.Sqs.Editor do
     {"counts", "Counts"}
   ]
 
-  # The text and number fields, by the input's suffix: the setting and how
+  # The text fields drawn here, by the input's suffix: the setting and how
   # it is stored.
   @fields %{
     "queue-url" => {"queue_url", :text},
     "region" => {"region", :text},
     "access-key-id" => {"access_key_id", :text},
     "secret-access-key" => {"secret_access_key", :text},
+    "session-token" => {"session_token", :text},
     "message-group-id" => {"message_group_id", :text},
     "deduplication-id" => {"deduplication_id", :text},
-    "delay-seconds" => {"delay_seconds", :number},
-    "max-messages" => {"max_messages", :number},
-    "wait-time-s" => {"wait_time_s", :number},
-    "visibility-timeout-s" => {"visibility_timeout_s", :number},
     "receipt-handle" => {"receipt_handle", :text},
     "release-after" => {"delay", :seconds}
   }
 
-  @common ~w(direction queue_url region access_key_id secret_access_key proxy_user_id targets)
+  @common ~w(direction queue_url region access_key_id secret_access_key session_token proxy_user_id targets)
   @item_receipt_handle "${input.item.receipt_handle}"
 
   @impl true
   def update(assigns, socket) do
     {:ok,
      socket
-     |> assign(assigns)
-     |> assign_new(:errors, fn -> [] end)
+     |> update_props(assigns)
      |> assign_new(:configured, fn -> %{} end)
-     |> assign_new(:read_only, fn -> false end)
      |> assign_new(:json_paths, fn -> %{} end)
      |> assign_new(:name_hints, fn -> %{} end)
      |> assign_new(:steps_before, fn -> [] end)
-     |> assign_new(:granted_proxy_users, fn -> [] end)
-     |> assign(:prefix, assigns[:prefix] || socket.assigns[:prefix])}
-  end
-
-  @impl true
-  def handle_event(event, params, %{assigns: %{read_only: true}} = socket) do
-    Logger.warning(
-      "Sqs.Editor #{event} refused: the pipeline editor is read-only (#{inspect(Map.keys(params))})"
-    )
-
-    {:noreply, socket}
+     |> assign_new(:granted_proxy_users, fn -> [] end)}
   end
 
   def handle_event("operation", %{"choice" => operation}, socket) do
     settings = settings(socket.assigns.settings)
 
     if operation in Sqs.operations() do
-      put_settings(socket, switch(settings, operation))
+      {:noreply, put_settings(socket, switch(settings, operation))}
     else
       Logger.warning("Sqs.Editor ignored operation #{inspect(operation)}")
       {:noreply, socket}
@@ -113,8 +110,22 @@ defmodule Alternera.Plugins.Sqs.Editor do
     settings = settings(socket.assigns.settings)
 
     if value == Sqs.defaults()[field],
-      do: put_settings(socket, Map.delete(settings, field)),
-      else: put_settings(socket, Map.put(settings, field, value))
+      do: {:noreply, put_settings(socket, Map.delete(settings, field))},
+      else: {:noreply, put_settings(socket, Map.put(settings, field, value))}
+  end
+
+  # A number field of the schema's (`Default.field/1`).
+  def handle_event("change", %{"_target" => [_root, _key]} = params, socket) do
+    %{prefix: prefix, settings: raw} = socket.assigns
+
+    case Default.changed(params, prefix, settings(raw), Sqs.settings_schema()) do
+      {:ok, settings} ->
+        {:noreply, put_settings(socket, settings)}
+
+      :error ->
+        Logger.warning("Sqs.Editor ignored a change of #{inspect(params["_target"])}")
+        {:noreply, socket}
+    end
   end
 
   def handle_event("change", %{"_target" => [name]} = params, socket)
@@ -125,19 +136,16 @@ defmodule Alternera.Plugins.Sqs.Editor do
 
     case field(name, prefix) do
       {:field, {key, :text}} when is_binary(value) ->
-        put_settings(socket, put_text(settings, key, value))
-
-      {:field, {key, :number}} when is_binary(value) ->
-        put_settings(socket, put_number(settings, key, value))
+        {:noreply, put_settings(socket, put_text(settings, key, value))}
 
       {:field, {_key, :seconds}} when is_binary(value) ->
-        put_settings(socket, put_release_after(settings, value))
+        {:noreply, put_settings(socket, put_release_after(settings, value))}
 
       {:proxy_user, _} when is_binary(value) ->
-        put_settings(socket, put_text(settings, "proxy_user_id", value))
+        {:noreply, put_settings(socket, put_text(settings, "proxy_user_id", value))}
 
       {:attribute, row, part} when is_binary(value) ->
-        put_settings(socket, put_attribute(settings, row, part, value))
+        {:noreply, put_settings(socket, put_attribute(settings, row, part, value))}
 
       _other ->
         Logger.warning("Sqs.Editor ignored a change of #{name}")
@@ -151,7 +159,7 @@ defmodule Alternera.Plugins.Sqs.Editor do
 
     case LocationPicker.changed(params, prefix, settings, side(settings)) do
       {:ok, settings} ->
-        put_settings(socket, settings)
+        {:noreply, put_settings(socket, settings)}
 
       :error ->
         Logger.warning("Sqs.Editor ignored a location change: #{inspect(Map.keys(params))}")
@@ -162,7 +170,7 @@ defmodule Alternera.Plugins.Sqs.Editor do
   def handle_event("add_attribute", _params, socket) do
     settings = settings(socket.assigns.settings)
     rows = Map.get(settings, "attributes", []) ++ [%{"name" => "", "value" => ""}]
-    put_settings(socket, Map.put(settings, "attributes", rows))
+    {:noreply, put_settings(socket, Map.put(settings, "attributes", rows))}
   end
 
   def handle_event("remove_attribute", %{"row" => row}, socket) do
@@ -171,7 +179,7 @@ defmodule Alternera.Plugins.Sqs.Editor do
 
     case Integer.parse(to_string(row)) do
       {at, ""} when at >= 0 and at < length(rows) ->
-        put_settings(socket, put_attributes(settings, List.delete_at(rows, at)))
+        {:noreply, put_settings(socket, put_attributes(settings, List.delete_at(rows, at)))}
 
       _other ->
         Logger.warning("Sqs.Editor ignored remove_attribute #{inspect(row)}")
@@ -185,7 +193,7 @@ defmodule Alternera.Plugins.Sqs.Editor do
 
     case TargetList.changed(params, prefix, rows(settings), side(settings), outputs(settings)) do
       {:ok, rows} ->
-        put_settings(socket, put_rows(settings, rows))
+        {:noreply, put_settings(socket, put_rows(settings, rows))}
 
       :error ->
         Logger.warning("Sqs.Editor ignored a To row change: #{inspect(Map.keys(params))}")
@@ -195,7 +203,8 @@ defmodule Alternera.Plugins.Sqs.Editor do
 
   def handle_event("add_target", _params, socket) do
     settings = settings(socket.assigns.settings)
-    put_settings(socket, put_rows(settings, TargetList.add(rows(settings), outputs(settings))))
+    rows = TargetList.add(rows(settings), outputs(settings))
+    {:noreply, put_settings(socket, put_rows(settings, rows))}
   end
 
   def handle_event("remove_target", %{"row" => row}, socket) do
@@ -203,17 +212,12 @@ defmodule Alternera.Plugins.Sqs.Editor do
 
     case TargetList.remove(rows(settings), row) do
       {:ok, rows} ->
-        put_settings(socket, put_rows(settings, rows))
+        {:noreply, put_settings(socket, put_rows(settings, rows))}
 
       :error ->
         Logger.warning("Sqs.Editor ignored remove_target #{inspect(row)}")
         {:noreply, socket}
     end
-  end
-
-  def handle_event(event, params, socket) do
-    Logger.warning("Sqs.Editor ignored #{event}: #{inspect(Map.keys(params))}")
-    {:noreply, socket}
   end
 
   # What an input's name says it edits.
@@ -295,16 +299,6 @@ defmodule Alternera.Plugins.Sqs.Editor do
   defp put_attributes(settings, []), do: Map.delete(settings, "attributes")
   defp put_attributes(settings, rows), do: Map.put(settings, "attributes", rows)
 
-  # The pipeline editor hears of a change only when the settings changed.
-  defp put_settings(socket, settings) do
-    if settings == settings(socket.assigns.settings) do
-      {:noreply, socket}
-    else
-      notify_step_settings_changed(socket.assigns, settings)
-      {:noreply, assign(socket, :settings, settings)}
-    end
-  end
-
   defp settings(settings) when is_map(settings),
     do: Map.new(settings, fn {key, value} -> {to_string(key), value} end)
 
@@ -339,10 +333,6 @@ defmodule Alternera.Plugins.Sqs.Editor do
        do: options ++ [{"#{selected} (not granted)", selected}],
        else: options
   end
-
-  defp number_placeholder(key), do: key |> then(&Sqs.defaults()[&1]) |> text()
-
-  defp range(key), do: Sqs.range(key)
 
   @impl true
   def render(assigns) do
@@ -411,6 +401,10 @@ defmodule Alternera.Plugins.Sqs.Editor do
           >
             {operation_help(@operation)}
           </p>
+          <.field_error
+            id={"#{@prefix}-sqs-operation-error"}
+            error={error_at(@setting_errors, ["operation"])}
+          />
         </div>
 
         <.callout
@@ -426,6 +420,7 @@ defmodule Alternera.Plugins.Sqs.Editor do
         <.text_field
           prefix={@prefix}
           field="queue-url"
+          error={error_at(@setting_errors, ["queue_url"])}
           label="Queue URL"
           value={@values["queue_url"]}
           placeholder="https://sqs.eu-north-1.amazonaws.com/123456789012/orders"
@@ -434,10 +429,11 @@ defmodule Alternera.Plugins.Sqs.Editor do
           target={@myself}
         />
 
-        <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
           <.text_field
             prefix={@prefix}
             field="region"
+            error={error_at(@setting_errors, ["region"])}
             label="Region"
             value={@values["region"]}
             {ByMatch.field(@by_match, "region", example: "from the queue URL")}
@@ -448,6 +444,7 @@ defmodule Alternera.Plugins.Sqs.Editor do
           <.text_field
             prefix={@prefix}
             field="access-key-id"
+            error={error_at(@setting_errors, ["access_key_id"])}
             label="Access key id"
             value={@values["access_key_id"]}
             {ByMatch.field(@by_match, "access_key_id", example: "{{AWS_ACCESS_KEY_ID}}")}
@@ -476,10 +473,40 @@ defmodule Alternera.Plugins.Sqs.Editor do
               disabled={@read_only}
               class={[@input_class, "mt-1"]}
             />
+            <.field_error
+              id={"#{@prefix}-sqs-secret-access-key-error"}
+              error={error_at(@setting_errors, ["secret_access_key"])}
+            />
+          </div>
+          <div>
+            <label
+              for={"#{@prefix}-sqs-session-token"}
+              class="block text-xs font-medium text-gray-700 dark:text-gray-300"
+            >
+              Session token
+            </label>
+            <input
+              type="text"
+              id={"#{@prefix}-sqs-session-token"}
+              name={"#{@prefix}-sqs-session-token"}
+              value={text(@values["session_token"])}
+              {ByMatch.field(@by_match, "session_token", example: "{{secret.AWS_SESSION_TOKEN}}")}
+              spellcheck="false"
+              autocomplete="off"
+              phx-change="change"
+              phx-debounce="300"
+              phx-target={@myself}
+              disabled={@read_only}
+              class={[@input_class, "mt-1"]}
+            />
+            <.field_error
+              id={"#{@prefix}-sqs-session-token-error"}
+              error={error_at(@setting_errors, ["session_token"])}
+            />
           </div>
         </div>
         <p id={"#{@prefix}-sqs-credentials-help"} class="text-xs text-gray-500 dark:text-gray-300">
-          The calls are signed with this key pair (AWS Signature Version 4). The secret is one tenant secret reference, {"{{secret.NAME}}"}: the step reads it to sign and never sends it.
+          The calls are signed with this key pair (AWS Signature Version 4). The secret is one tenant secret reference, {"{{secret.NAME}}"}: the step reads it to sign and never sends it. Temporary credentials (STS, an assumed role) also need their session token, another secret reference, which goes with each call.
         </p>
         <ByMatch.note
           id={"#{@prefix}-sqs-credentials-note"}
@@ -512,6 +539,10 @@ defmodule Alternera.Plugins.Sqs.Editor do
           >
             The calls go out as this user. A forward pipeline of the user that changes their headers or body breaks the signature.
           </p>
+          <.field_error
+            id={"#{@prefix}-sqs-proxy-user-error"}
+            error={error_at(@setting_errors, ["proxy_user_id"])}
+          />
           <p
             :if={@granted_proxy_users == []}
             id={"#{@prefix}-sqs-no-proxy-users"}
@@ -528,7 +559,7 @@ defmodule Alternera.Plugins.Sqs.Editor do
               prefix={@prefix}
               role="source"
               label="Body"
-              error={LocationPicker.error_for(@errors, "source")}
+              error={LocationPicker.error_for(@errors, "source", @setting_errors, ["source"])}
               side={@side}
               settings={@values}
               hints={@location_hints}
@@ -541,6 +572,7 @@ defmodule Alternera.Plugins.Sqs.Editor do
             <.text_field
               prefix={@prefix}
               field="message-group-id"
+              error={error_at(@setting_errors, ["message_group_id"])}
               label="Message group id"
               value={@values["message_group_id"]}
               placeholder="none (FIFO queues)"
@@ -551,6 +583,7 @@ defmodule Alternera.Plugins.Sqs.Editor do
             <.text_field
               prefix={@prefix}
               field="deduplication-id"
+              error={error_at(@setting_errors, ["deduplication_id"])}
               label="Deduplication id"
               value={@values["deduplication_id"]}
               placeholder="none (FIFO queues)"
@@ -558,17 +591,20 @@ defmodule Alternera.Plugins.Sqs.Editor do
               read_only={@read_only}
               target={@myself}
             />
-            <.number_field
+            <Default.field
+              field={schema_field("delay_s")}
+              path={["delay_s"]}
+              settings={@values}
               prefix={@prefix}
-              field="delay-seconds"
-              key="delay_seconds"
-              label="Delay (s)"
-              value={@values["delay_seconds"]}
-              placeholder="the queue's"
+              setting_errors={@setting_errors}
+              errors={@errors}
               read_only={@read_only}
               target={@myself}
             />
           </div>
+          <p id={"#{@prefix}-sqs-send-help"} class="text-xs text-gray-500 dark:text-gray-300">
+            A blank delay is the queue's own.
+          </p>
           <div id={"#{@prefix}-sqs-attributes"}>
             <div class="flex items-center justify-between">
               <span class="text-xs font-medium text-gray-700 dark:text-gray-300">Attributes</span>
@@ -586,10 +622,14 @@ defmodule Alternera.Plugins.Sqs.Editor do
             <p :if={@attributes == []} class="mt-1 text-xs text-gray-500 dark:text-gray-300">
               None. Each is sent as a String message attribute; SQS takes at most ten.
             </p>
+            <.field_error
+              id={"#{@prefix}-sqs-attributes-error"}
+              error={list_error(@setting_errors, "attributes")}
+            />
             <div
               :for={{attribute, row} <- Enum.with_index(@attributes)}
               id={"#{@prefix}-sqs-attribute-#{row}"}
-              class="mt-1 flex items-center gap-2"
+              class="mt-1 flex flex-wrap items-center gap-2"
             >
               <input
                 type="text"
@@ -631,43 +671,50 @@ defmodule Alternera.Plugins.Sqs.Editor do
               >
                 <.icon name="hero-trash" class="h-3 w-3" />
               </button>
+              <.field_error
+                id={"#{@prefix}-sqs-attribute-#{row}-error"}
+                error={error_at(@setting_errors, ["attributes", row])}
+              />
             </div>
           </div>
         </div>
 
         <div :if={@operation == "receive"} id={"#{@prefix}-sqs-receive"} class="space-y-3">
           <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
-            <.number_field
+            <Default.field
+              field={schema_field("max_messages")}
+              path={["max_messages"]}
+              settings={@values}
               prefix={@prefix}
-              field="max-messages"
-              key="max_messages"
-              label="Batch size"
-              value={@values["max_messages"]}
-              placeholder={number_placeholder("max_messages")}
+              setting_errors={@setting_errors}
+              errors={@errors}
               read_only={@read_only}
               target={@myself}
             />
-            <.number_field
+            <Default.field
+              field={schema_field("wait_time_s")}
+              path={["wait_time_s"]}
+              settings={@values}
               prefix={@prefix}
-              field="wait-time-s"
-              key="wait_time_s"
-              label="Wait time (s)"
-              value={@values["wait_time_s"]}
-              placeholder={number_placeholder("wait_time_s")}
+              setting_errors={@setting_errors}
+              errors={@errors}
               read_only={@read_only}
               target={@myself}
             />
-            <.number_field
+            <Default.field
+              field={schema_field("visibility_timeout_s")}
+              path={["visibility_timeout_s"]}
+              settings={@values}
               prefix={@prefix}
-              field="visibility-timeout-s"
-              key="visibility_timeout_s"
-              label="Visibility timeout (s)"
-              value={@values["visibility_timeout_s"]}
-              placeholder="the queue's"
+              setting_errors={@setting_errors}
+              errors={@errors}
               read_only={@read_only}
               target={@myself}
             />
           </div>
+          <p id={"#{@prefix}-sqs-receive-help"} class="text-xs text-gray-500 dark:text-gray-300">
+            A blank visibility timeout is the queue's own.
+          </p>
           <.choice
             prefix={@prefix}
             field="when_empty"
@@ -710,6 +757,7 @@ defmodule Alternera.Plugins.Sqs.Editor do
           <.text_field
             prefix={@prefix}
             field="receipt-handle"
+            error={error_at(@setting_errors, ["receipt_handle"])}
             label="Receipt handle"
             value={@values["receipt_handle"]}
             placeholder="${input.item.receipt_handle}"
@@ -723,6 +771,10 @@ defmodule Alternera.Plugins.Sqs.Editor do
             :if={@operation == "release"}
             prefix={@prefix}
             field="release-after"
+            error={
+              error_at(@setting_errors, ["delay"]) ||
+                error_at(@setting_errors, ["visibility_timeout_s"])
+            }
             label="Visible again after (s)"
             value={@values["delay"] || @values["visibility_timeout_s"]}
             placeholder="0"
@@ -738,6 +790,7 @@ defmodule Alternera.Plugins.Sqs.Editor do
           outputs={@outputs}
           side={@side}
           errors={@errors}
+          setting_errors={@setting_errors}
           hints={@location_hints}
           target={@myself}
           input_class={@row_input_class}
@@ -777,6 +830,7 @@ defmodule Alternera.Plugins.Sqs.Editor do
   attr(:read_only, :boolean, required: true)
   attr(:target, :any, required: true)
   attr(:class, :string, default: nil)
+  attr(:error, :string, default: nil, doc: "the save's error at this field (`error_at/2`)")
 
   defp text_field(assigns) do
     ~H"""
@@ -800,52 +854,44 @@ defmodule Alternera.Plugins.Sqs.Editor do
         phx-debounce="300"
         phx-target={@target}
         disabled={@read_only}
-        class="alternera-input-sm w-full font-mono"
+        class={["alternera-input-sm w-full font-mono", @error && "alternera-input-error"]}
         wrapper_class="mt-1"
       />
+      <.field_error id={"#{@prefix}-sqs-#{@field}-error"} error={@error} />
     </div>
     """
   end
 
-  attr(:prefix, :string, required: true)
-  attr(:field, :string, required: true)
-  attr(:key, :string, required: true)
-  attr(:label, :string, required: true)
-  attr(:value, :any, required: true)
-  attr(:placeholder, :string, default: nil)
-  attr(:read_only, :boolean, required: true)
-  attr(:target, :any, required: true)
+  attr(:id, :string, required: true)
+  attr(:error, :string, default: nil)
 
-  defp number_field(assigns) do
-    {min, max} = range(assigns.key)
-    assigns = assign(assigns, min: min, max: max)
-
+  defp field_error(assigns) do
     ~H"""
-    <div>
-      <label
-        for={"#{@prefix}-sqs-#{@field}"}
-        class="block text-xs font-medium text-gray-700 dark:text-gray-300"
-      >
-        {@label}
-      </label>
-      <input
-        type="number"
-        id={"#{@prefix}-sqs-#{@field}"}
-        name={"#{@prefix}-sqs-#{@field}"}
-        value={text(@value)}
-        placeholder={@placeholder}
-        min={@min}
-        max={@max}
-        autocomplete="off"
-        phx-change="change"
-        phx-debounce="300"
-        phx-target={@target}
-        disabled={@read_only}
-        class="alternera-input-sm mt-1 w-full"
-      />
-    </div>
+    <p
+      :if={@error}
+      id={@id}
+      role="alert"
+      class="mt-1 text-xs font-medium text-red-700 dark:text-red-300"
+    >
+      {@error}
+    </p>
     """
   end
+
+  # The save's error at `path` or under it, in words at its field.
+  defp error_at(setting_errors, path) do
+    case RowErrors.at(setting_errors, path) do
+      nil -> nil
+      error -> RowErrors.field_text(error)
+    end
+  end
+
+  # An error about a list as a whole (too many rows), not one of its rows.
+  defp list_error(setting_errors, key),
+    do: Enum.find_value(setting_errors || [], &(&1.key == [key] && RowErrors.field_text(&1)))
+
+  # A number field of the schema's, which `Default.field/1` draws.
+  defp schema_field(key), do: Enum.find(Sqs.settings_schema(), &(&1.key == key))
 
   attr(:prefix, :string, required: true)
   attr(:field, :string, required: true)

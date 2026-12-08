@@ -10,9 +10,16 @@ defmodule Alternera.Plugins.Sqs.SigV4 do
   URI-encoded once, as every service but S3 expects; the query is sorted by
   name and then value and each part encoded as RFC 3986 unreserved.
 
+  Temporary credentials (STS, an assumed role) add a session token, which
+  goes in the `x-amz-security-token` header and is signed with the rest:
+  `token_headers/1` gives that header for a signer, the caller adds it to
+  the request's headers, and `authorization/2` refuses a signer whose token
+  the request does not carry.
+
   The tests check it against the AWS SigV4 test suite's `get-vanilla`,
-  `post-vanilla` and `get-vanilla-query` signatures, and against a request
-  signed by an independent implementation.
+  `post-vanilla`, `get-vanilla-query` and `post-sts-header-before`
+  signatures, and against a request signed by an independent
+  implementation.
   """
 
   @algorithm "AWS4-HMAC-SHA256"
@@ -26,10 +33,14 @@ defmodule Alternera.Plugins.Sqs.SigV4 do
           required(:body) => iodata()
         }
 
-  @typedoc "Who signs and for what: the key pair, the region and service, and the time."
+  @typedoc """
+  Who signs and for what: the key pair, the session token of temporary
+  credentials (nil or absent for none), the region and service, and the time.
+  """
   @type signer :: %{
           required(:access_key_id) => String.t(),
           required(:secret_access_key) => String.t(),
+          optional(:session_token) => String.t() | nil,
           required(:region) => String.t(),
           required(:service) => String.t(),
           required(:amz_date) => String.t()
@@ -38,15 +49,43 @@ defmodule Alternera.Plugins.Sqs.SigV4 do
   @doc """
   The `Authorization` header's value for `request`, signed by `signer`.
   `request`'s headers must hold the `x-amz-date` that `signer.amz_date`
-  names.
+  names, and the signer's session token as `token_headers/1` gives it;
+  raises `ArgumentError` when they do not hold the token.
   """
   @spec authorization(request(), signer()) :: String.t()
   def authorization(request, signer) do
+    carries_token!(request, signer)
     {signed_headers, canonical} = canonical_request(request)
     signature = signature(string_to_sign(canonical, signer), signer)
 
     "#{@algorithm} Credential=#{signer.access_key_id}/#{scope(signer)}, " <>
       "SignedHeaders=#{signed_headers}, Signature=#{signature}"
+  end
+
+  @doc """
+  The headers a request signed by `signer` must carry beside its own: the
+  session token in `x-amz-security-token`, or none without one.
+  """
+  @spec token_headers(signer()) :: [{String.t(), String.t()}]
+  def token_headers(%{session_token: token}) when is_binary(token) and token != "",
+    do: [{"x-amz-security-token", token}]
+
+  def token_headers(_signer), do: []
+
+  # A token the request does not carry would sign without it, and AWS
+  # would refuse the call as from an unknown key: refused here instead.
+  defp carries_token!(request, signer) do
+    for {name, value} <- token_headers(signer) do
+      carried? =
+        Enum.any?(request.headers, fn {key, given} ->
+          String.downcase(key) == name and given == value
+        end)
+
+      unless carried?,
+        do: raise(ArgumentError, "the request does not carry the signer's #{name} header")
+    end
+
+    :ok
   end
 
   @doc """

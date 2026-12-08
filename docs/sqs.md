@@ -38,15 +38,23 @@ calls with an access key (AWS Signature Version 4):
 - **Secret access key** (`secret_access_key`), exactly one tenant secret
   reference, `{{secret.AWS_SECRET_ACCESS_KEY}}`, never the key itself. The
   step reads the secret to sign each call and never sends it;
+- **Session token** (`session_token`), only for temporary credentials,
+  such as those of an assumed IAM role or AWS STS: exactly one tenant
+  secret reference, `{{secret.AWS_SESSION_TOKEN}}`. The step sends it in
+  the `X-Amz-Security-Token` header and signs it with the call. Leave it
+  empty for an IAM user's long-term access key;
 - **Region** (`region`), such as `eu-north-1`. An AWS queue URL names its
   region in its host, so it is needed only for a queue at another URL.
 
 The key belongs to an IAM user or role allowed the SQS actions the steps
-use: `sqs:SendMessage`, `sqs:ReceiveMessage`, `sqs:DeleteMessage` and
-`sqs:ChangeMessageVisibility`. These three are usually the same for every
-step, so a [Configuration step](pipelines.md#plugin-settings) sets them
-once (**Add plugin** → Amazon SQS), and a step that leaves them empty
-takes them from it. The queue URL, the receipt handle, the FIFO ids and
+use: `sqs:SendMessage`, `sqs:ReceiveMessage`, `sqs:DeleteMessage`,
+`sqs:ChangeMessageVisibility` and, for **Counts**, `sqs:GetQueueAttributes`.
+The credentials and the region are usually the same for every step, so a
+[Configuration step](pipelines.md#plugin-settings) sets them once
+(**Add plugin** → Amazon SQS), and a step that leaves them empty takes
+them from it. Temporary credentials expire: whatever renews them must
+update the tenant secrets (and the access key id's variable), which the
+next call reads. The queue URL, the receipt handle, the FIFO ids and
 the attributes' values take `${…}` templates, never a secret: they go
 into the message, which the queue keeps and hands to every consumer.
 
@@ -54,7 +62,8 @@ The calls go out as the **Proxy user** (`proxy_user_id`): one of the
 tenant's, active, with **Pipelines may act as this user** granted, as for
 a [Request](plugin-request.md#the-call-goes-through-the-forward-side)
 step. Each call is an exchange of its own, recorded under the step's
-exchange, its `Authorization` header shown as `[REDACTED]`. Its JSON body
+exchange, its `Authorization` header shown as `[REDACTED]`; a session
+token's `X-Amz-Security-Token` header is recorded as sent. Its JSON body
 is recorded as sent, the message body of a send or the messages a
 receive brought included; only a credential field (such as `password`
 or `access_token`) is masked, and the tenant's own
@@ -75,7 +84,7 @@ as JSON.
 |-------|---------|-|
 | **Message group id** | `message_group_id` | The group a FIFO queue keeps in order; a FIFO queue needs one. |
 | **Deduplication id** | `deduplication_id` | The id a FIFO queue drops a second message by, within five minutes. Left out, a queue with content-based deduplication uses the body's hash. |
-| **Delay (s)** | `delay_seconds` | How long the queue holds the message before delivering it, up to 900; the queue's own delay when left out. A FIFO queue (its name ends in `.fifo`) takes a delay only as its own setting, so a step that sets one for it fails. |
+| **Delay (s)** | `delay_s` | How long the queue holds the message before delivering it, up to 900; the queue's own delay when left out. A FIFO queue (its name ends in `.fifo`) takes a delay only as its own setting, so a step that sets one for it fails. |
 | **Attributes** | `attributes` | Name and value pairs sent with the message as String attributes, at most 10; a value is a template, and an attribute whose value resolves to nothing is left out. |
 
 ```yaml
@@ -132,10 +141,11 @@ an empty run. **Go on** (`continue`) runs the next steps with no messages.
 later steps delete each message once its work is done, and one whose work
 failed is delivered again. **On arrival** (`immediate`) deletes every
 message as it arrives, before any work, so a message whose work fails is
-lost. When SQS refuses some of the deletes, the step goes on with the
-messages it deleted, and the refused ones stay hidden until their
-visibility timeout runs out, when the queue delivers them again. When it
-refuses every one, or the delete call fails, the step fails.
+lost. A message counts as deleted only when SQS's answer says so. When
+SQS refuses some of the deletes, or its answer leaves some out, the step
+goes on with the messages it deleted, and the others stay hidden until
+their visibility timeout runs out, when the queue delivers them again.
+When it deletes none, or the delete call fails, the step fails.
 
 The pipeline that consumes runs from a **Continuous** trigger on the
 [**Triggers**](app:/pipelines?pipelines_tab=triggers) tab, whose next
@@ -215,8 +225,15 @@ queue's and the credentials':
 | `region` | Needed unless an AWS queue URL's host names it. |
 | `access_key_id` | Often `{{AWS_ACCESS_KEY_ID}}`. |
 | `secret_access_key` | One tenant secret reference, `{{secret.AWS_SECRET_ACCESS_KEY}}`. |
+| `session_token` | For temporary credentials only, one tenant secret reference, `{{secret.AWS_SESSION_TOKEN}}`. |
 
-No Configuration step runs for a source, so each is set here. The calls
+No Configuration step runs for a source, so each is set here. A
+tenant variable it names that the tenant does not have stops the trigger
+from opening the source, rather than be sent as its text. The secret
+and the session token are read again for every call, so renewed ones
+take at once; the access key id is read when the trigger opens the
+source, so credentials whose key id changes take when the trigger is
+saved again, or paused and resumed. The calls
 go out as the trigger's proxy user. A poll asks for at most ten
 messages, waits up to 20 seconds for the first (less where the
 trigger's **Long poll wait** says, in whole seconds), and hides each for the
@@ -301,10 +318,10 @@ changes nothing on the queue.
 
 | Type | When |
 |------|------|
-| `auth_failed` | The secret access key's secret could not be read, such as a name the tenant has no secret for. |
+| `auth_failed` | The secret access key's or the session token's secret could not be read, such as a name the tenant has no secret for. |
 | `http_status` | SQS answered outside 2xx; the message carries SQS's error code and its words, such as `QueueDoesNotExist` or `SignatureDoesNotMatch`, and the error the status. |
 | `sqs_failure` | SQS refused to delete every one of an immediate receive's messages. |
-| `invalid_response` | The answer is not the JSON it should be, a receive's holds an entry that is not a message with an id and a receipt handle, or a counts answer carries no `Attributes`. |
+| `invalid_response` | The answer is not the JSON it should be, a receive's holds an entry that is not a message with an id and a receipt handle, an immediate receive's delete answer names none of its messages deleted, or a counts answer carries no `Attributes`. |
 | `invalid_source` | A send's body has no value or is not text. |
 | `invalid_config` | The queue URL is not one, the region is not set and the URL names none, the access key id or the receipt handle resolves to nothing, a release's delay resolves to no whole number of seconds in range, or a send sets a delay for a FIFO queue. |
 | `response_too_large` | A receive's answer was larger than the 16 MiB the step reads: ten of SQS's largest messages can be. Lower **Batch size** (`max_messages`). |

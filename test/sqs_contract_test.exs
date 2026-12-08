@@ -9,6 +9,7 @@ defmodule Alternera.Plugins.SqsContractTest do
   use Alternera.Plugin.Test.Contract
 
   alias Alternera.Plugin.Location
+  alias Alternera.Plugin.Settings
   alias Alternera.Plugin.Test, as: PluginTest
   alias Alternera.Plugins.Sqs
   alias Alternera.Plugins.Sqs.SigV4
@@ -17,6 +18,7 @@ defmodule Alternera.Plugins.SqsContractTest do
   @queue "https://sqs.eu-north-1.amazonaws.com/123456789012/orders"
   @endpoint "https://sqs.eu-north-1.amazonaws.com/"
   @secret "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"
+  @token "FQoGZXIvYXdzEXAMPLEsessiontoken//+abc=="
 
   @request %{
     id: "exch-1",
@@ -101,13 +103,13 @@ defmodule Alternera.Plugins.SqsContractTest do
       assert {:ok, %{operation: "receive", max_messages: 1, wait_time_s: 20}} =
                Sqs.init(settings("receive"))
 
-      assert {:error, ["Amazon SQS: a receive step does not take attributes"]} =
+      assert {:error, ["a receive step does not take attributes"]} =
                Sqs.init(settings("receive", %{"attributes" => []}))
 
-      assert {:error, ["Amazon SQS: max_messages is 1 to 10"]} =
+      assert {:error, ["max_messages must be a whole number from 1 to 10"]} =
                Sqs.init(settings("receive", %{"max_messages" => 11}))
 
-      assert {:error, ["Amazon SQS: receipt_handle is required: " <> _]} =
+      assert {:error, ["receipt_handle is required: " <> _]} =
                Sqs.init(settings("delete"))
 
       assert {:ok, %{visibility_timeout_s: 0}} =
@@ -115,7 +117,7 @@ defmodule Alternera.Plugins.SqsContractTest do
     end
 
     test "the secret access key is one secret reference, never the key itself" do
-      assert {:error, ["Amazon SQS: secret_access_key is one tenant secret reference" <> _]} =
+      assert {:error, ["secret_access_key is one tenant secret reference" <> _]} =
                Sqs.init(settings("send", %{"secret_access_key" => @secret}))
 
       assert {:error, [_]} =
@@ -131,7 +133,7 @@ defmodule Alternera.Plugins.SqsContractTest do
     end
 
     test "checks a literal queue URL and region" do
-      assert {:error, ["Amazon SQS: queue_url \"ftp://x/q\" is not a queue URL" <> _]} =
+      assert {:error, ["queue_url \"ftp://x/q\" is not a queue URL" <> _]} =
                Sqs.init(settings("send", %{"queue_url" => "ftp://x/q"}))
 
       assert {:error, [_]} = Sqs.init(settings("send", %{"queue_url" => "https://sqs.x.com/"}))
@@ -139,16 +141,126 @@ defmodule Alternera.Plugins.SqsContractTest do
       assert {:ok, %{queue_url: "{{QUEUE}}"}} =
                Sqs.init(settings("send", %{"queue_url" => "{{QUEUE}}"}))
 
-      assert {:error, ["Amazon SQS: region \"EU North\" is not a region's name" <> _]} =
+      assert {:error, ["region \"EU North\" is not a region's name" <> _]} =
                Sqs.init(settings("send", %{"region" => "EU North"}))
     end
 
-    test "the region and the key pair are configurable; the rest is the step's" do
+    test "the region and the credentials are configurable; the rest is the step's" do
       configurable = Enum.map(Alternera.Plugin.configurable_fields(Sqs), & &1.key)
-      assert Enum.sort(configurable) == ~w(access_key_id region secret_access_key)
+      assert Enum.sort(configurable) == ~w(access_key_id region secret_access_key session_token)
 
       bare = Map.drop(settings("receive"), ~w(access_key_id secret_access_key))
-      assert {:ok, %{access_key_id: nil, secret_access_key: nil}} = Sqs.init(bare)
+
+      assert {:ok, %{access_key_id: nil, secret_access_key: nil, session_token: nil}} =
+               Sqs.init(bare)
+    end
+
+    test "every error at once, each keyed at its field" do
+      settings =
+        settings("receive", %{
+          "queue_url" => "orders",
+          "max_messages" => 11,
+          "attributes" => [%{"name" => "a", "value" => "1"}],
+          "proxy_user_id" => "nobody",
+          "targets" => [%{"output" => "waiting", "to" => %{"in" => "vars", "name" => "w"}}]
+        })
+
+      # The schema's errors come first: the plugin's own run on settings
+      # that passed it.
+      assert [%{key: ["max_messages"], rule: :range}] = Settings.errors(Sqs, settings)
+
+      settings = Map.delete(settings, "max_messages")
+
+      assert Enum.map(Settings.errors(Sqs, settings), & &1.key) == [
+               ["attributes"],
+               ["queue_url"],
+               ["proxy_user_id"],
+               ["targets", 0, "output"]
+             ]
+
+      assert {:error, messages} = Sqs.init(settings)
+
+      assert "To row 1: a receive step has no output \"waiting\": its outputs are messages, message, count, status" in messages
+
+      send =
+        settings("send", %{
+          "attributes" => [
+            %{"name" => "tenant", "value" => "1"},
+            %{"name" => "", "value" => ""},
+            %{"name" => " tenant ", "value" => "2"},
+            %{"name" => "", "value" => "3"}
+          ]
+        })
+
+      assert [%{key: ["attributes", 2, "name"]}, %{key: ["attributes", 3, "name"]}] =
+               Settings.errors(Sqs, send)
+
+      assert {:error,
+              ["attribute 3: tenant is named twice", "attribute 4: an attribute needs a name"]} =
+               Sqs.init(send)
+    end
+
+    test "the session token is optional, one secret reference revealed to sign" do
+      assert {:ok, %{session_token: "{{secret.AWS_TOKEN}}"}} =
+               Sqs.init(settings("send", %{"session_token" => " {{secret.AWS_TOKEN}} "}))
+
+      assert {:ok, %{session_token: nil}} = Sqs.init(settings("send", %{"session_token" => ""}))
+
+      assert {:error, ["session_token is one tenant secret reference" <> _]} =
+               Sqs.init(settings("send", %{"session_token" => @token}))
+
+      assert %{reveal: true, secrecy: :secret, required: false} =
+               Enum.find(Sqs.settings_schema(), &(&1.key == "session_token"))
+    end
+
+    test "direction takes the sides the schema lists, an answer step's among them" do
+      %{type: :direction, allows: allows} =
+        Enum.find(Sqs.settings_schema(), &(&1.key == "direction"))
+
+      assert allows == [:request, :response, :answer]
+
+      for direction <- ~w(request response answer) do
+        assert {:ok, _opts} = Sqs.init(settings("send", %{"direction" => direction}))
+      end
+    end
+  end
+
+  describe "a lenient load" do
+    test "resolves a kept attribute at its stored row, past a row it left out" do
+      stub(fn _call -> answer(200, ~s({"MessageId":"m-1"})) end)
+
+      settings =
+        settings("send", %{
+          "attributes" => [
+            %{"name" => String.duplicate("n", 257), "value" => "dropped"},
+            %{"name" => "origin", "value" => "${method}"}
+          ]
+        })
+
+      assert {:ok, %{attributes: [{"origin", "${method}", 1}]}, [_skipped]} = Sqs.load(settings)
+
+      step = PluginTest.step!(Sqs, settings)
+
+      assert {:ok, _body, %{status: 200}, _result} =
+               PluginTest.run_step(step, :request_body, "hi", context(%{phase: :request_body}))
+
+      assert_received {:called, call, _opts}
+
+      assert %{"origin" => %{"DataType" => "String", "StringValue" => "GET"}} ==
+               Jason.decode!(call.body)["MessageAttributes"]
+    end
+
+    test "keys an error in a kept row at its stored index" do
+      settings =
+        settings("send", %{
+          "attributes" => [
+            %{"name" => String.duplicate("n", 257), "value" => "dropped"},
+            %{"name" => "a", "value" => "1"},
+            %{"name" => "a", "value" => "2"}
+          ]
+        })
+
+      assert {:error, ["attribute 3: a is named twice"]} = Sqs.load(settings)
     end
   end
 
@@ -239,6 +351,74 @@ defmodule Alternera.Plugins.SqsContractTest do
       assert header(call, "authorization") =~ "/x/sqs/aws4_request"
     end
 
+    test "a session token is sent in X-Amz-Security-Token and signed" do
+      stub(fn _call -> answer(200, "{}") end)
+
+      step =
+        PluginTest.step!(Sqs, settings("receive", %{"session_token" => "{{secret.AWS_TOKEN}}"}))
+
+      ctx = context(%{test_secrets: %{"AWS_SECRET" => @secret, "AWS_TOKEN" => @token}})
+
+      assert {:return, nil, _summary} = PluginTest.run_step(step, :request, @request, ctx)
+      assert_received {:called, call, _opts}
+      assert header(call, "x-amz-security-token") == @token
+      amz_date = header(call, "x-amz-date")
+
+      expected =
+        SigV4.authorization(
+          %{
+            method: "POST",
+            path: "/",
+            query: [],
+            headers: [
+              {"host", "sqs.eu-north-1.amazonaws.com"},
+              {"content-type", "application/x-amz-json-1.0"},
+              {"x-amz-date", amz_date},
+              {"x-amz-target", "AmazonSQS.ReceiveMessage"},
+              {"x-amz-security-token", @token}
+            ],
+            body: call.body
+          },
+          %{
+            access_key_id: "AKIDEXAMPLE",
+            secret_access_key: @secret,
+            session_token: @token,
+            region: "eu-north-1",
+            service: "sqs",
+            amz_date: amz_date
+          }
+        )
+
+      assert header(call, "authorization") == expected
+      assert expected =~ "SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;"
+
+      # Without one, no header.
+      stub(fn _call -> answer(200, "{}") end)
+
+      PluginTest.run_step(
+        PluginTest.step!(Sqs, settings("receive")),
+        :request,
+        @request,
+        context()
+      )
+
+      assert_received {:called, call, _opts}
+      refute List.keymember?(call.headers, "x-amz-security-token", 0)
+    end
+
+    test "a session token the tenant does not have fails auth_failed and sends nothing" do
+      PluginTest.stub_outbound(fn _call, _context, _opts -> flunk("a call went out") end)
+
+      step =
+        PluginTest.step!(Sqs, settings("receive", %{"session_token" => "{{secret.AWS_TOKEN}}"}))
+
+      assert {:error, "auth_failed", message} =
+               PluginTest.run_step(step, :request, @request, context())
+
+      assert message =~ "session token"
+      assert message =~ "AWS_TOKEN"
+    end
+
     test "a secret the tenant does not have fails auth_failed and sends nothing" do
       PluginTest.stub_outbound(fn _call, _context, _opts -> flunk("a call went out") end)
 
@@ -279,7 +459,7 @@ defmodule Alternera.Plugins.SqsContractTest do
             "source" => %{"in" => "vars", "name" => "order"},
             "message_group_id" => "${method}",
             "deduplication_id" => "d-1",
-            "delay_seconds" => 5
+            "delay_s" => 5
           })
         )
 
@@ -486,6 +666,62 @@ defmodule Alternera.Plugins.SqsContractTest do
       assert {:cont, _request, %{summary: %{deleted: 2, delete_refused: 1}}} =
                PluginTest.run_step(step, :request, @request, context())
     end
+
+    test "immediate deletes count a message deleted only where Successful names it" do
+      {:ok, delete_answer} = Agent.start_link(fn -> nil end)
+
+      PluginTest.stub_outbound(fn call, _context, _opts ->
+        case header(call, "x-amz-target") do
+          "AmazonSQS.ReceiveMessage" -> answer(200, @messages)
+          "AmazonSQS.DeleteMessageBatch" -> answer(200, Agent.get(delete_answer, & &1))
+        end
+      end)
+
+      step = PluginTest.step!(Sqs, settings("receive", %{"delete" => "immediate"}))
+
+      # An Id SQS wrote as a number names the same entry as its text.
+      Agent.update(
+        delete_answer,
+        fn _ ->
+          ~s({"Successful":[{"Id":0}],"Failed":[{"Id":1,"Code":"InternalError","Message":"x"}]})
+        end
+      )
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert {:cont, _request,
+                  %{
+                    values: %{"count" => 1, "messages" => [%{"message_id" => "m-1"}]},
+                    summary: %{deleted: 1, delete_refused: 1}
+                  }} = PluginTest.run_step(step, :request, @request, context())
+        end)
+
+      assert log =~ "SQS refused 1 (InternalError: x); the step goes on with the 1 it deleted"
+
+      # One the answer names neither way is not counted deleted.
+      Agent.update(delete_answer, fn _ -> ~s({"Successful":[{"Id":"0"}]}) end)
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert {:cont, _request,
+                  %{
+                    values: %{"count" => 1, "messages" => [%{"message_id" => "m-1"}]},
+                    summary: %{deleted: 1, delete_unconfirmed: 1}
+                  }} = PluginTest.run_step(step, :request, @request, context())
+        end)
+
+      assert log =~ "SQS named 1 neither way; the step goes on"
+
+      # An answer that names none deleted fails, and nothing is lost.
+      for empty <- ["{}", ~s({"Successful":[]}), ""] do
+        Agent.update(delete_answer, fn _ -> empty end)
+
+        assert {:error, "invalid_response", message, %{calls: [_, _]}} =
+                 PluginTest.run_step(step, :request, @request, context())
+
+        assert message =~ "names none of the 2 deleted"
+      end
+    end
   end
 
   describe "the call's shape" do
@@ -516,8 +752,11 @@ defmodule Alternera.Plugins.SqsContractTest do
     test "a FIFO queue refuses a message's own delay" do
       fifo = "https://sqs.eu-north-1.amazonaws.com/1/orders.fifo"
 
-      assert {:error, ["Amazon SQS: delay_seconds: a FIFO queue takes a delay only" <> _]} =
-               Sqs.init(settings("send", %{"queue_url" => fifo, "delay_seconds" => 5}))
+      assert {:error, ["delay_s: a FIFO queue takes a delay only" <> _]} =
+               Sqs.init(settings("send", %{"queue_url" => fifo, "delay_s" => 5}))
+
+      assert {:error, ["delay_seconds is not a setting"]} =
+               Sqs.init(settings("send", %{"delay_seconds" => 5}))
 
       assert {:ok, _opts} = Sqs.init(settings("send", %{"queue_url" => fifo}))
 
@@ -528,7 +767,7 @@ defmodule Alternera.Plugins.SqsContractTest do
           Sqs,
           settings("send", %{
             "queue_url" => "{{QUEUE}}",
-            "delay_seconds" => 5,
+            "delay_s" => 5,
             "source" => %{"in" => "vars", "name" => "x"}
           })
         )
@@ -542,7 +781,7 @@ defmodule Alternera.Plugins.SqsContractTest do
             })
         })
 
-      assert {:error, "invalid_config", "delay_seconds: orders.fifo is a FIFO queue" <> _} =
+      assert {:error, "invalid_config", "delay_s: orders.fifo is a FIFO queue" <> _} =
                PluginTest.run_step(step, :request, @request, ctx)
     end
 
@@ -617,23 +856,6 @@ defmodule Alternera.Plugins.SqsContractTest do
       assert %{"VisibilityTimeout" => 30} = Jason.decode!(call.body)
     end
 
-    test "a release compiled before delays existed runs on its visibility timeout" do
-      stub(fn _call -> answer(200, "{}") end)
-
-      step =
-        PluginTest.step!(
-          Sqs,
-          settings("release", %{"receipt_handle" => "h-1", "visibility_timeout_s" => 7})
-        )
-
-      assert Map.has_key?(step.opts, :delay)
-      old = %{step | opts: Map.delete(step.opts, :delay)}
-
-      assert {:cont, _request, _extras} = PluginTest.run_step(old, :request, @request, context())
-      assert_received {:called, call, _}
-      assert %{"VisibilityTimeout" => 7} = Jason.decode!(call.body)
-    end
-
     test "a delay that resolves to no whole number in range fails invalid_config" do
       PluginTest.stub_outbound(fn _call, _context, _opts -> flunk("sent a bad delay") end)
 
@@ -665,7 +887,7 @@ defmodule Alternera.Plugins.SqsContractTest do
       assert {:ok, %{delay: nil, visibility_timeout_s: 0}} = Sqs.init(settings("release", handle))
       assert {:ok, %{delay: "45"}} = Sqs.init(settings("release", Map.put(handle, "delay", "45")))
 
-      assert {:error, ["Amazon SQS: a release takes visibility_timeout_s or delay, not both"]} =
+      assert {:error, ["visibility_timeout_s and delay cannot be set together"]} =
                Sqs.init(
                  settings(
                    "release",
@@ -673,7 +895,7 @@ defmodule Alternera.Plugins.SqsContractTest do
                  )
                )
 
-      assert {:error, ["Amazon SQS: delay (Visible again after) is not a whole number" <> _]} =
+      assert {:error, ["delay (Visible again after) is not a whole number" <> _]} =
                Sqs.init(settings("release", Map.put(handle, "delay", "50000")))
 
       assert {:ok, %{delay: "${var.d}", visibility_timeout_s: nil}} =
@@ -684,7 +906,7 @@ defmodule Alternera.Plugins.SqsContractTest do
                  )
                )
 
-      assert {:error, ["Amazon SQS: a delete step does not take delay"]} =
+      assert {:error, ["a delete step does not take delay"]} =
                Sqs.init(settings("delete", Map.put(handle, "delay", "5")))
     end
   end
@@ -693,7 +915,7 @@ defmodule Alternera.Plugins.SqsContractTest do
     test "takes no settings of the other operations" do
       assert {:ok, %{operation: "counts"}} = Sqs.init(settings("counts"))
 
-      assert {:error, ["Amazon SQS: a counts step does not take receipt_handle"]} =
+      assert {:error, ["a counts step does not take receipt_handle"]} =
                Sqs.init(settings("counts", %{"receipt_handle" => "h"}))
     end
 
@@ -757,8 +979,9 @@ defmodule Alternera.Plugins.SqsContractTest do
       assert message =~ ~s(no output "messages")
       assert message =~ "waiting, in_flight, delayed, status"
 
-      assert {:error, [message]} = Sqs.init(settings("counts", %{"target" => to}))
-      assert message =~ "does not take target"
+      # The SDK's single "target" form is not one this step stores.
+      assert {:error, messages} = Sqs.init(settings("counts", %{"target" => to}))
+      assert "a counts step does not take target" in messages
     end
 
     test "other operations refuse its outputs, and it theirs" do

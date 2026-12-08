@@ -7,7 +7,7 @@ defmodule Alternera.Plugins.Sqs do
     * `send` sends one message to the queue: its body is the step's
       `source` (the side's body by default), with `attributes` (String
       message attributes), and, for a FIFO queue, `message_group_id` and
-      `deduplication_id`, or `delay_seconds`;
+      `deduplication_id`, or `delay_s`;
     * `receive` long-polls the queue for up to `max_messages` messages,
       waiting up to `wait_time_s` for the first, and hides each from other
       consumers for the queue's visibility timeout, or
@@ -53,8 +53,11 @@ defmodule Alternera.Plugins.Sqs do
   `access_key_id` is a plain template, so a tenant variable fills it;
   `secret_access_key` is one tenant secret reference,
   `{{secret.AWS_SECRET_ACCESS_KEY}}`, revealed in-process to sign the call
-  (`Plugin.Secret.reveal/3`) and never sent. Both and `region` may be set
-  by a Configuration step (`configurable`). `queue_url`, the receipt
+  (`Plugin.Secret.reveal/3`) and never sent. Temporary credentials (STS, an
+  assumed role) add `session_token`, one tenant secret reference too,
+  revealed and sent in `X-Amz-Security-Token`, which the signature covers.
+  The three and `region` may be set by a Configuration step
+  (`configurable`). `queue_url`, the receipt
   handle, the FIFO ids and the attributes' values are plain templates:
   each goes into a message the queue keeps and hands to its consumers.
 
@@ -84,15 +87,19 @@ defmodule Alternera.Plugins.Sqs do
     guide: "../../../docs/guide.md",
     name: "Amazon SQS",
     description:
-      "Sends a message to an Amazon SQS queue, receives messages with a long poll, deletes or releases a received one, or reads the queue's counts. It is also the message source of a source trigger. Calls are signed (AWS Signature Version 4) with an access key and a tenant secret, as a proxy user.",
+      "Sends a message to an Amazon SQS queue, receives messages with a long poll, deletes or releases a received one, or reads the queue's counts. It is also the message source of a source trigger. Calls are signed (AWS Signature Version 4) with an access key and a tenant secret, and a session token for temporary credentials, as a proxy user.",
     directional: true,
     stoppable: true,
     run_in_task: true,
-    exchange: true
+    exchange: true,
+    settings: :cast
 
   @behaviour Alternera.Plugin.Provisional.Editing
 
   alias Alternera.Plugin.Location
+  alias Alternera.Plugin.Secret
+  alias Alternera.Plugin.SettingError
+  alias Alternera.Plugin.Settings
   alias Alternera.Plugin.Targets
   alias Alternera.Plugins.Sqs.Client
 
@@ -101,13 +108,12 @@ defmodule Alternera.Plugins.Sqs do
   def source, do: Alternera.Plugins.Sqs.Source
 
   @operations ~w(send receive delete release counts)
-  @directions ~w(request response answer)
   @when_empty ~w(return continue)
   @delete_modes ~w(manual immediate)
 
-  @common ~w(operation direction queue_url region access_key_id secret_access_key proxy_user_id targets)
+  @common ~w(operation direction queue_url region access_key_id secret_access_key session_token proxy_user_id targets)
   @by_operation %{
-    "send" => ~w(source message_group_id deduplication_id delay_seconds attributes),
+    "send" => ~w(source message_group_id deduplication_id delay_s attributes),
     "receive" => ~w(max_messages wait_time_s visibility_timeout_s when_empty delete),
     "delete" => ~w(receipt_handle),
     "release" => ~w(receipt_handle visibility_timeout_s delay),
@@ -126,7 +132,7 @@ defmodule Alternera.Plugins.Sqs do
   @max_messages {1, 10}
   @wait_time_s {0, 20}
   @visibility_timeout_s {0, 43_200}
-  @delay_seconds {0, 900}
+  @delay_s {0, 900}
 
   # The longest delay template a release takes, in bytes: ours, not SQS's.
   @max_delay 1024
@@ -144,8 +150,6 @@ defmodule Alternera.Plugins.Sqs do
 
   # A proxy user's id: a UUID in its hyphenated form, either case.
   @uuid ~r/\A[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\z/
-  # One tenant secret reference, stamped or not (`Plugin.Secret.reveal/3`).
-  @secret_reference ~r/\A\{\{secret\.[A-Za-z0-9_]+(?:\.[A-Za-z0-9_-]{22})?\}\}\z/
   @region ~r/\A[a-z0-9][a-z0-9-]{0,62}\z/
 
   @doc "The operations a step does."
@@ -170,379 +174,261 @@ defmodule Alternera.Plugins.Sqs do
   @spec operation_keys(String.t()) :: [String.t()]
   def operation_keys(operation), do: Map.get(@by_operation, operation, [])
 
-  @doc "A receive step's defaults, by key."
+  @doc "The schema's defaults, by key."
   @spec defaults() :: %{String.t() => term()}
   def defaults,
-    do: %{
-      "max_messages" => @default_max_messages,
-      "wait_time_s" => @default_wait_time_s,
-      "when_empty" => "return",
-      "delete" => "manual"
-    }
+    do: for(%{key: key, default: value} <- settings_schema(), into: %{}, do: {key, value})
 
   @doc "The inclusive range of a number setting."
   @spec range(String.t()) :: {integer(), integer()}
   def range("max_messages"), do: @max_messages
   def range("wait_time_s"), do: @wait_time_s
   def range("visibility_timeout_s"), do: @visibility_timeout_s
-  def range("delay_seconds"), do: @delay_seconds
+  def range("delay_s"), do: @delay_s
 
   ## Settings
 
+  # The schema checks types, enums, ranges, lengths and defaults, the
+  # direction and the locations (`Plugin.Settings`); a release takes a
+  # number or a template, never both.
   @impl true
-  def init(settings) when is_map(settings) do
-    settings = Map.new(settings, fn {key, value} -> {to_string(key), value} end)
+  def settings_rules, do: [{:at_most_one, ["visibility_timeout_s", "delay"]}]
 
-    with {:ok, operation} <- operation(settings),
-         :ok <- known_keys(settings, operation),
-         {:ok, direction, access} <- direction(Map.get(settings, "direction")),
-         {:ok, queue_url} <- queue_url(Map.get(settings, "queue_url")),
-         {:ok, region} <- region(Map.get(settings, "region")),
-         {:ok, access_key_id} <- optional_text(settings, "access_key_id", @max_access_key_id),
-         {:ok, secret} <- secret_access_key(Map.get(settings, "secret_access_key")),
-         {:ok, user} <- proxy_user(Map.get(settings, "proxy_user_id")),
-         {:ok, own} <- operation_opts(operation, settings, direction, access),
-         :ok <- fifo_delay(queue_url, own),
-         {:ok, rows} <- rows(settings, operation, access) do
-      {:ok,
-       Map.merge(own, %{
-         operation: operation,
-         direction: direction,
-         queue_url: queue_url,
-         region: region,
-         access_key_id: access_key_id,
-         secret_access_key: secret,
-         proxy_user_id: user,
-         targets: rows
-       })}
-    else
-      {:error, message} -> {:error, ["Amazon SQS: " <> message]}
+  # What no schema says: which keys each operation takes, the shapes of a
+  # literal queue URL, region, secret reference and proxy user, what a
+  # FIFO queue refuses, a literal release delay, the attribute rows the
+  # editor left blank or named twice, and To rows of the operation's own
+  # outputs. Every error is keyed at its field.
+  @impl true
+  def settings_opts(%Settings{values: values, raw: raw} = settings) do
+    operation = values["operation"]
+    attributes = attributes(Settings.rows(settings, ["attributes"]))
+
+    errors =
+      List.flatten([
+        other_operations(raw, operation),
+        queue_url(values["queue_url"]),
+        region(values["region"]),
+        secret_reference(values, "secret_access_key"),
+        secret_reference(values, "session_token"),
+        proxy_user(values["proxy_user_id"]),
+        receipt_handle(values, operation),
+        delay(values["delay"], operation),
+        fifo_delay(values, operation),
+        attribute_errors(attributes),
+        own_outputs(settings, operation)
+      ])
+
+    case errors do
+      [] -> {:ok, opts(settings, operation, attributes)}
+      errors -> {:error, errors}
     end
   end
 
-  def init(_settings), do: {:error, ["Amazon SQS: settings are an object"]}
-
-  defp operation(%{"operation" => operation}) when operation in @operations, do: {:ok, operation}
-
-  defp operation(%{"operation" => other}),
-    do: {:error, "operation #{inspect(other)} is not one of #{Enum.join(@operations, ", ")}"}
-
-  defp operation(_settings),
-    do: {:error, "operation is required: one of #{Enum.join(@operations, ", ")}"}
-
-  defp known_keys(settings, operation) do
-    case Map.keys(settings) -- (@common ++ operation_keys(operation)) do
-      [] ->
-        :ok
-
-      unknown ->
-        {:error, "a #{operation} step does not take #{Enum.join(Enum.sort(unknown), ", ")}"}
-    end
+  defp opts(%Settings{values: values, direction: direction} = settings, operation, attributes) do
+    Map.merge(own_opts(operation, settings, attributes), %{
+      operation: operation,
+      direction: direction,
+      queue_url: values["queue_url"],
+      region: blank(values["region"]),
+      access_key_id: blank(values["access_key_id"]),
+      secret_access_key: blank(values["secret_access_key"]),
+      session_token: blank(values["session_token"]),
+      proxy_user_id: String.downcase(values["proxy_user_id"]),
+      targets: settings.targets || []
+    })
   end
 
-  defp direction(direction) when direction in @directions do
-    case direction do
-      "answer" -> {:ok, :answer, :answer}
-      side -> {:ok, String.to_existing_atom(side), String.to_existing_atom(side)}
-    end
+  defp own_opts("send", %Settings{values: values} = settings, attributes) do
+    %{
+      source: Map.get(settings.locations, ["source"]) || own_body(settings.direction),
+      message_group_id: blank(values["message_group_id"]),
+      deduplication_id: blank(values["deduplication_id"]),
+      delay_s: values["delay_s"],
+      attributes: for({:ok, name, value, index} <- attributes, do: {name, value, index})
+    }
   end
 
-  defp direction(nil),
-    do: {:error, "a step needs a direction (its section gives it)"}
+  defp own_opts("receive", %Settings{values: values}, _attributes) do
+    %{
+      max_messages: values["max_messages"],
+      wait_time_s: values["wait_time_s"],
+      visibility_timeout_s: values["visibility_timeout_s"],
+      when_empty: String.to_existing_atom(values["when_empty"]),
+      delete: String.to_existing_atom(values["delete"])
+    }
+  end
 
-  defp direction(other),
-    do: {:error, "direction #{inspect(other)} is not one of #{Enum.join(@directions, ", ")}"}
+  defp own_opts("delete", %Settings{values: values}, _attributes),
+    do: %{receipt_handle: values["receipt_handle"]}
+
+  defp own_opts("release", %Settings{values: values}, _attributes) do
+    delay = blank(values["delay"])
+
+    %{
+      receipt_handle: values["receipt_handle"],
+      delay: delay,
+      visibility_timeout_s: values["visibility_timeout_s"] || if(delay, do: nil, else: 0)
+    }
+  end
+
+  defp own_opts("counts", _settings, _attributes), do: %{}
+
+  # A key of another operation: the editor drops them when the operation
+  # is switched, so one that is stored would never be read. The SDK's
+  # `"target"` beside a To list is not one this step takes either.
+  defp other_operations(raw, operation) do
+    for key <- Map.keys(raw) -- (@common ++ operation_keys(operation)), is_binary(key) do
+      SettingError.new([key], "a #{operation} step does not take #{key}")
+    end
+  end
 
   # A literal is checked here; one with a reference when it is resolved.
-  defp queue_url(url) when is_binary(url) do
-    case String.trim(url) do
-      "" -> {:error, "queue_url is required: the queue's URL"}
-      url -> if template?(url), do: {:ok, url}, else: Client.check_queue_url(url)
-    end
-  end
-
-  defp queue_url(nil), do: {:error, "queue_url is required: the queue's URL"}
-  defp queue_url(_other), do: {:error, "queue_url is a URL"}
-
-  # Empty is taken from an AWS queue URL's host when the call is built.
-  defp region(nil), do: {:ok, nil}
-
-  defp region(region) when is_binary(region) do
-    region = String.trim(region)
-
-    cond do
-      region == "" -> {:ok, nil}
-      template?(region) -> {:ok, region}
-      Regex.match?(@region, region) -> {:ok, region}
-      true -> {:error, "region #{inspect(region)} is not a region's name, such as eu-north-1"}
-    end
-  end
-
-  defp region(_other), do: {:error, "region is text"}
-
-  # Empty is left to a Configuration step (the runner fails the step
-  # `not_configured` when none sets it).
-  defp secret_access_key(nil), do: {:ok, nil}
-
-  defp secret_access_key(text) when is_binary(text) do
-    text = String.trim(text)
-
-    cond do
-      text == "" ->
-        {:ok, nil}
-
-      Regex.match?(@secret_reference, text) ->
-        {:ok, text}
-
-      true ->
-        {:error,
-         "secret_access_key is one tenant secret reference, {{secret.NAME}}, never the key itself"}
-    end
-  end
-
-  defp secret_access_key(_other),
-    do: {:error, "secret_access_key is one tenant secret reference, {{secret.NAME}}"}
-
-  defp optional_text(settings, key, max) do
-    case Map.get(settings, key) do
-      nil -> {:ok, nil}
-      text when is_binary(text) -> text |> String.trim() |> checked_text(key, max)
-      _other -> {:error, "#{key} is text"}
-    end
-  end
-
-  defp checked_text("", _key, _max), do: {:ok, nil}
-
-  defp checked_text(text, key, max) do
-    if byte_size(text) > max,
-      do: {:error, "#{key} is at most #{max} bytes"},
-      else: {:ok, text}
-  end
-
-  defp proxy_user(id) when is_binary(id) do
-    id = String.trim(id)
-
-    if Regex.match?(@uuid, id),
-      do: {:ok, String.downcase(id)},
-      else: {:error, "proxy_user_id is not a proxy user's id"}
-  end
-
-  defp proxy_user(_none),
-    do: {:error, "proxy_user_id is required: the proxy user the calls are made as"}
-
-  defp operation_opts("send", settings, direction, access) do
-    with {:ok, source} <- source(settings, direction, access),
-         {:ok, group} <- optional_text(settings, "message_group_id", @max_id),
-         {:ok, dedup} <- optional_text(settings, "deduplication_id", @max_id),
-         {:ok, delay} <- number(settings, "delay_seconds", nil),
-         {:ok, attributes} <- attributes(Map.get(settings, "attributes")) do
-      {:ok,
-       %{
-         source: source,
-         message_group_id: group,
-         deduplication_id: dedup,
-         delay_seconds: delay,
-         attributes: attributes
-       }}
-    end
-  end
-
-  defp operation_opts("receive", settings, _direction, _access) do
-    with {:ok, max} <- number(settings, "max_messages", @default_max_messages),
-         {:ok, wait} <- number(settings, "wait_time_s", @default_wait_time_s),
-         {:ok, visibility} <- number(settings, "visibility_timeout_s", nil),
-         {:ok, when_empty} <- choice(settings, "when_empty", @when_empty),
-         {:ok, delete} <- choice(settings, "delete", @delete_modes) do
-      {:ok,
-       %{
-         max_messages: max,
-         wait_time_s: wait,
-         visibility_timeout_s: visibility,
-         when_empty: when_empty,
-         delete: delete
-       }}
-    end
-  end
-
-  defp operation_opts("delete", settings, _direction, _access) do
-    with {:ok, handle} <- receipt_handle(settings) do
-      {:ok, %{receipt_handle: handle}}
-    end
-  end
-
-  defp operation_opts("release", settings, _direction, _access) do
-    with {:ok, handle} <- receipt_handle(settings),
-         {:ok, delay} <- delay(settings),
-         {:ok, visibility} <-
-           number(settings, "visibility_timeout_s", if(delay, do: nil, else: 0)) do
-      {:ok, %{receipt_handle: handle, visibility_timeout_s: visibility, delay: delay}}
-    end
-  end
-
-  defp operation_opts("counts", _settings, _direction, _access), do: {:ok, %{}}
-
-  # A FIFO queue takes a delay only as its own setting, and refuses a
-  # message's `DelaySeconds`. A queue URL with a reference is checked when
-  # it is resolved (`Sqs.Client`).
-  defp fifo_delay(queue_url, %{delay_seconds: delay}) when is_integer(delay) do
-    if not template?(queue_url) and Client.fifo?(queue_url),
-      do: {:error, "delay_seconds: a FIFO queue takes a delay only as its own setting"},
-      else: :ok
-  end
-
-  defp fifo_delay(_queue_url, _opts), do: :ok
-
-  # A release's delay as a template, for one the pipeline works out; a
-  # whole number of seconds is `visibility_timeout_s`. Text with no
-  # template is checked here, a template when it resolves (`Sqs.Client`).
-  defp delay(settings) do
-    with {:ok, delay} <- optional_text(settings, "delay", @max_delay) do
-      cond do
-        is_nil(delay) ->
-          {:ok, nil}
-
-        Map.get(settings, "visibility_timeout_s") != nil ->
-          {:error, "a release takes visibility_timeout_s or delay, not both"}
-
-        template?(delay) ->
-          {:ok, delay}
-
-        true ->
-          with {:ok, _seconds} <- Client.delay_seconds(delay), do: {:ok, delay}
+  defp queue_url(url) do
+    if template?(url) do
+      []
+    else
+      case Client.check_queue_url(url) do
+        {:ok, _url} -> []
+        {:error, message} -> SettingError.new(["queue_url"], message)
       end
     end
   end
 
-  defp receipt_handle(settings) do
-    case Map.get(settings, "receipt_handle") do
-      text when is_binary(text) ->
-        case String.trim(text) do
-          "" -> {:error, "receipt_handle is required: the handle the receive gave the message"}
-          handle -> {:ok, handle}
-        end
+  # Empty is taken from an AWS queue URL's host when the call is built.
+  defp region(region) when region in [nil, ""], do: []
 
-      nil ->
-        {:error, "receipt_handle is required: the handle the receive gave the message"}
+  defp region(region) do
+    if template?(region) or Regex.match?(@region, region),
+      do: [],
+      else:
+        SettingError.new(
+          ["region"],
+          "region #{inspect(region)} is not a region's name, such as eu-north-1"
+        )
+  end
 
-      _other ->
-        {:error, "receipt_handle is text"}
+  # The secret access key or the session token: one tenant secret
+  # reference (`Plugin.Secret.reference?/1`), never the value itself.
+  # Empty is left to a Configuration step: the runner fails the step
+  # `not_configured` when none sets the secret; no token is none.
+  defp secret_reference(values, key) do
+    value = values[key]
+
+    if value in [nil, ""] or Secret.reference?(value),
+      do: [],
+      else:
+        SettingError.new(
+          [key],
+          "#{key} is one tenant secret reference, {{secret.NAME}}, never the value itself"
+        )
+  end
+
+  defp proxy_user(id) do
+    if is_binary(id) and Regex.match?(@uuid, id),
+      do: [],
+      else: SettingError.new(["proxy_user_id"], "proxy_user_id is not a proxy user's id")
+  end
+
+  defp receipt_handle(values, operation) when operation in ["delete", "release"] do
+    if values["receipt_handle"] in [nil, ""],
+      do:
+        SettingError.new(
+          ["receipt_handle"],
+          "receipt_handle is required: the handle the receive gave the message"
+        ),
+      else: []
+  end
+
+  defp receipt_handle(_values, _operation), do: []
+
+  # A release's delay as a template, for one the pipeline works out; a
+  # whole number of seconds is `visibility_timeout_s`. Text with no
+  # template is checked here, a template when it resolves (`Sqs.Client`).
+  defp delay(delay, "release") when is_binary(delay) and delay != "" do
+    if template?(delay) do
+      []
+    else
+      case Client.release_delay(delay) do
+        {:ok, _seconds} -> []
+        {:error, message} -> SettingError.new(["delay"], message)
+      end
     end
   end
 
-  # Left out, the source is the side's own body: the request's in Before
-  # and an Implementation, the response's in After.
-  defp source(settings, direction, access) do
-    case Map.get(settings, "source") do
-      nil ->
-        {:ok, own_body(direction)}
+  defp delay(_delay, _operation), do: []
 
-      %{} = raw ->
-        with {:ok, location} <- Location.parse(raw),
-             :ok <- Location.allowed(location, access, :read) do
-          {:ok, location}
-        else
-          {:error, message} -> {:error, "source: " <> message}
-        end
+  # A FIFO queue takes a delay only as its own setting, and refuses a
+  # message's `DelaySeconds`. A queue URL with a reference is checked when
+  # it is resolved (`Sqs.Client`).
+  defp fifo_delay(%{"delay_s" => delay, "queue_url" => url}, "send")
+       when is_integer(delay) and is_binary(url) do
+    if not template?(url) and Client.fifo?(url),
+      do:
+        SettingError.new(
+          ["delay_s"],
+          "delay_s: a FIFO queue takes a delay only as its own setting"
+        ),
+      else: []
+  end
 
-      _other ->
-        {:error, "source is a place of the exchange"}
+  defp fifo_delay(_values, _operation), do: []
+
+  # Each attribute row as `{:ok, name, value, index}`, `index` its place in
+  # the stored list (`Settings.rows/2`: a lenient load may have left a row
+  # out of `values`), which its value's template is resolved at, or
+  # `{:error, error}`. A row with neither a name nor a value is one the
+  # editor just added, and is left out.
+  defp attributes(rows) do
+    rows
+    |> Enum.reject(fn {row, _index} -> row["name"] == "" and row["value"] == "" end)
+    |> Enum.map(fn
+      {%{"name" => ""}, index} ->
+        {:error, SettingError.new(["attributes", index, "name"], "an attribute needs a name")}
+
+      {row, index} ->
+        {:ok, row["name"], row["value"], index}
+    end)
+  end
+
+  defp attribute_errors(attributes) do
+    {errors, _seen} =
+      Enum.reduce(attributes, {[], MapSet.new()}, fn
+        {:error, error}, {errors, seen} ->
+          {[error | errors], seen}
+
+        {:ok, name, _value, index}, {errors, seen} ->
+          if MapSet.member?(seen, name),
+            do:
+              {[
+                 SettingError.new(["attributes", index, "name"], "#{name} is named twice")
+                 | errors
+               ], seen},
+            else: {errors, MapSet.put(seen, name)}
+      end)
+
+    Enum.reverse(errors)
+  end
+
+  # A To row of another operation's output would write nothing. The parsed
+  # rows are the kept ones in order, named by their stored index.
+  defp own_outputs(%Settings{targets: rows} = settings, operation) do
+    names = Enum.map(operation_outputs(operation), & &1.name)
+    indexes = Enum.map(Settings.rows(settings, ["targets"]), &elem(&1, 1))
+
+    for {%{output: output}, index} <- Enum.zip(rows || [], indexes), output not in names do
+      SettingError.new(
+        ["targets", index, "output"],
+        "a #{operation} step has no output #{inspect(output)}: its outputs are #{Enum.join(names, ", ")}"
+      )
     end
   end
 
   defp own_body(direction),
     do: %{in: Location.own_body(Location.phase_side(direction)), path: nil}
 
-  defp number(settings, key, default) do
-    case Map.get(settings, key) do
-      nil ->
-        {:ok, default}
-
-      value when is_integer(value) ->
-        {min, max} = range(key)
-
-        if value in min..max,
-          do: {:ok, value},
-          else: {:error, "#{key} is #{min} to #{max}"}
-
-      other ->
-        {:error, "#{key} is a whole number, not #{inspect(other)}"}
-    end
-  end
-
-  defp choice(settings, key, values) do
-    case Map.get(settings, key) do
-      nil -> {:ok, String.to_existing_atom(hd(values))}
-      value when is_binary(value) -> choice_value(value, key, values)
-      other -> {:error, "#{key} #{inspect(other)} is not one of #{Enum.join(values, ", ")}"}
-    end
-  end
-
-  defp choice_value(value, key, values) do
-    if value in values,
-      do: {:ok, String.to_existing_atom(value)},
-      else: {:error, "#{key} #{inspect(value)} is not one of #{Enum.join(values, ", ")}"}
-  end
-
-  defp attributes(nil), do: {:ok, []}
-
-  # Each attribute as `{name, value, index}`, `index` its place in the
-  # stored list, which its value's template is resolved at. A row with
-  # neither a name nor a value is one the editor just added, and is left
-  # out; SQS takes at most ten.
-  defp attributes(list) when is_list(list) do
-    list
-    |> Enum.with_index()
-    |> Enum.reject(fn {entry, _index} -> blank_attribute?(entry) end)
-    |> Enum.reduce_while({:ok, []}, fn {entry, index}, {:ok, acc} ->
-      at = index + 1
-
-      case attribute(entry) do
-        {:ok, {name, value}} ->
-          if List.keymember?(acc, name, 0),
-            do: {:halt, {:error, "attribute #{at}: #{name} is named twice"}},
-            else: {:cont, {:ok, [{name, value, index} | acc]}}
-
-        {:error, message} ->
-          {:halt, {:error, "attribute #{at}: #{message}"}}
-      end
-    end)
-    |> case do
-      {:ok, pairs} when length(pairs) > @max_attributes ->
-        {:error, "a message takes at most #{@max_attributes} attributes"}
-
-      {:ok, pairs} ->
-        {:ok, Enum.reverse(pairs)}
-
-      error ->
-        error
-    end
-  end
-
-  defp attributes(_other), do: {:error, "attributes is a list of {name, value}"}
-
-  defp blank_attribute?(%{"name" => name, "value" => value})
-       when is_binary(name) and is_binary(value),
-       do: String.trim(name) == "" and value == ""
-
-  defp blank_attribute?(_entry), do: false
-
-  defp attribute(%{"name" => name, "value" => value}) when is_binary(name) and is_binary(value) do
-    case String.trim(name) do
-      "" -> {:error, "an attribute needs a name"}
-      name when byte_size(name) > @max_name -> {:error, "a name is at most #{@max_name} bytes"}
-      name -> {:ok, {name, value}}
-    end
-  end
-
-  defp attribute(%{"name" => _name}), do: {:error, "an attribute's value is text"}
-  defp attribute(_entry), do: {:error, "an attribute is a {name, value} object"}
-
-  defp rows(settings, operation, access) do
-    case Targets.parse(settings, operation_outputs(operation), access) do
-      {:ok, rows} -> {:ok, rows}
-      {:error, message} -> {:error, message}
-    end
-  end
+  defp blank(""), do: nil
+  defp blank(value), do: value
 
   defp template?(text), do: String.contains?(text, "${") or String.contains?(text, "{{")
 
@@ -724,16 +610,19 @@ defmodule Alternera.Plugins.Sqs do
       },
       %{
         key: "direction",
-        type: :enum,
+        type: :direction,
+        allows: [:request, :response, :answer],
         required: true,
-        values: ~w(request response),
-        description: "The side the step runs on; its section gives it."
+        description:
+          "The side the step runs on; its section gives it: `answer` on an Implementation of own steps."
       },
       %{
         key: "queue_url",
         configurable: false,
         type: :string,
         required: true,
+        trim: true,
+        min_length: 1,
         role: :template,
         secrecy: :plain,
         template_label: "queue URL",
@@ -744,6 +633,7 @@ defmodule Alternera.Plugins.Sqs do
         key: "region",
         type: :string,
         required: false,
+        trim: true,
         role: :template,
         secrecy: :plain,
         template_label: "region",
@@ -754,6 +644,8 @@ defmodule Alternera.Plugins.Sqs do
         key: "access_key_id",
         type: :string,
         required: true,
+        trim: true,
+        max_length: @max_access_key_id,
         role: :template,
         secrecy: :plain,
         template_label: "access key id",
@@ -764,6 +656,7 @@ defmodule Alternera.Plugins.Sqs do
         key: "secret_access_key",
         type: :string,
         required: true,
+        trim: true,
         role: :template,
         secrecy: :secret,
         reveal: true,
@@ -771,26 +664,37 @@ defmodule Alternera.Plugins.Sqs do
           "The secret access key as one tenant secret reference, `{{secret.AWS_SECRET_ACCESS_KEY}}`, never sent. A Configuration step may set it."
       },
       %{
+        key: "session_token",
+        type: :string,
+        required: false,
+        trim: true,
+        role: :template,
+        secrecy: :secret,
+        reveal: true,
+        description:
+          "Temporary credentials' (STS, an assumed role) session token as one tenant secret reference, `{{secret.AWS_SESSION_TOKEN}}`, sent in `X-Amz-Security-Token` and signed; left out for long-term keys. A Configuration step may set it."
+      },
+      %{
         key: "proxy_user_id",
         configurable: false,
         type: :string,
         required: true,
+        trim: true,
         description: "The calls' proxy user: active, granted \"Pipelines may act as this user\"."
       },
-      Map.put(
-        Location.schema_field(
-          "source",
-          "send: the message body's place (the side's body when left out); a value that is not text goes as JSON.",
-          false
-        ),
-        :role,
-        :location
+      Location.schema_field(
+        "source",
+        "send: the message body's place (the side's body when left out); a value that is not text goes as JSON.",
+        required: false,
+        role: :location
       ),
       %{
         key: "message_group_id",
         configurable: false,
         type: :string,
         required: false,
+        trim: true,
+        max_length: @max_id,
         role: :template,
         secrecy: :plain,
         template_label: "message group id",
@@ -801,6 +705,8 @@ defmodule Alternera.Plugins.Sqs do
         configurable: false,
         type: :string,
         required: false,
+        trim: true,
+        max_length: @max_id,
         role: :template,
         secrecy: :plain,
         template_label: "deduplication id",
@@ -808,11 +714,12 @@ defmodule Alternera.Plugins.Sqs do
           "send: a FIFO queue drops a repeat of this id within five minutes; left out, content-based deduplication hashes the body."
       },
       %{
-        key: "delay_seconds",
+        key: "delay_s",
+        label: "Delay (s)",
         configurable: false,
         type: :integer,
         required: false,
-        range: @delay_seconds,
+        range: @delay_s,
         description: "send: how long the queue holds the message first; a FIFO queue refuses it."
       },
       %{
@@ -820,10 +727,18 @@ defmodule Alternera.Plugins.Sqs do
         configurable: false,
         type: :list,
         required: false,
+        max_items: @max_attributes,
         item_label: "attribute",
         item: %{
           fields: [
-            %{key: "name", type: :string, required: true, description: "The attribute's name."},
+            %{
+              key: "name",
+              type: :string,
+              required: true,
+              trim: true,
+              max_length: @max_name,
+              description: "The attribute's name."
+            },
             %{
               key: "value",
               type: :string,
@@ -839,24 +754,29 @@ defmodule Alternera.Plugins.Sqs do
       },
       %{
         key: "max_messages",
+        label: "Batch size",
         configurable: false,
         type: :integer,
         required: false,
         range: @max_messages,
+        default: @default_max_messages,
         description:
           "receive: the most messages one poll brings (default #{@default_max_messages})."
       },
       %{
         key: "wait_time_s",
+        label: "Wait time (s)",
         configurable: false,
         type: :integer,
         required: false,
         range: @wait_time_s,
+        default: @default_wait_time_s,
         description:
           "receive: how long SQS waits for a message (default 20, cut to the time left)."
       },
       %{
         key: "visibility_timeout_s",
+        label: "Visibility timeout (s)",
         configurable: false,
         type: :integer,
         required: false,
@@ -870,6 +790,7 @@ defmodule Alternera.Plugins.Sqs do
         type: :enum,
         required: false,
         values: @when_empty,
+        default: "return",
         description:
           "receive: a poll that brought no message: `return` (default) ends the pipeline with nothing, an empty run to a trigger; `continue` goes on with none."
       },
@@ -879,6 +800,7 @@ defmodule Alternera.Plugins.Sqs do
         type: :enum,
         required: false,
         values: @delete_modes,
+        default: "manual",
         description:
           "receive: `manual` (default) leaves deleting to later steps, so a message whose work fails comes again; `immediate` deletes on arrival (at most once)."
       },
@@ -887,6 +809,8 @@ defmodule Alternera.Plugins.Sqs do
         configurable: false,
         type: :string,
         required: false,
+        trim: true,
+        max_length: @max_delay,
         role: :template,
         secrecy: :plain,
         template_label: "delay",
@@ -897,6 +821,7 @@ defmodule Alternera.Plugins.Sqs do
         configurable: false,
         type: :string,
         required: false,
+        trim: true,
         role: :template,
         secrecy: :plain,
         template_label: "receipt handle",

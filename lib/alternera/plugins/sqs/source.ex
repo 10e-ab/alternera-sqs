@@ -7,12 +7,21 @@ defmodule Alternera.Plugins.Sqs.Source do
 
   Its settings are the queue's and the credentials': `queue_url`,
   `region` (needed unless an AWS queue URL's host names it),
-  `access_key_id` and `secret_access_key`, one tenant secret reference
-  revealed when the source opens. A source stands in no pipeline, so no
-  Configuration step fills them: each is set here, and a tenant variable
-  (`{{NAME}}`) fills a plain one when the source opens. How long a poll
+  `access_key_id`, `secret_access_key`, one tenant secret reference, and
+  for temporary credentials `session_token`, another. A source stands in
+  no pipeline, so no Configuration step fills them: each is set here, and
+  a tenant variable (`{{NAME}}`) fills a plain one when the source opens;
+  one still unfilled then (the tenant has no such variable) fails the open
+  `invalid_config` rather than be sent as its text. How long a poll
   waits, how long a message stays hidden and how many come at once are the
   runner's, not settings.
+
+  The secret and the token are revealed when the source opens, so one the
+  tenant lacks fails the open `auth_failed`, and again for every call, so
+  a rotated value takes at the next call; the session keeps only their
+  references. The access key id is a plain setting, filled once when the
+  source opens: rotated temporary credentials whose key id changes take
+  when the trigger is reopened (saved, or paused and resumed).
 
   The calls (`Sqs.Client` signs and reads them):
 
@@ -48,6 +57,9 @@ defmodule Alternera.Plugins.Sqs.Source do
 
   alias Alternera.Plugin.Provisional.Outbound
   alias Alternera.Plugin.Provisional.Source, as: Contract
+  alias Alternera.Plugin.Secret
+  alias Alternera.Plugin.SettingError
+  alias Alternera.Plugin.Settings
   alias Alternera.Plugins.Sqs
   alias Alternera.Plugins.Sqs.Client
 
@@ -70,6 +82,8 @@ defmodule Alternera.Plugins.Sqs.Source do
         label: "Queue URL",
         type: :string,
         required: true,
+        trim: true,
+        min_length: 1,
         description:
           "The queue's URL, `https://sqs.<region>.amazonaws.com/<account>/<queue>`, or a tenant variable `{{NAME}}` that holds it."
       },
@@ -78,6 +92,7 @@ defmodule Alternera.Plugins.Sqs.Source do
         label: "Region",
         type: :string,
         required: false,
+        trim: true,
         description:
           "The AWS region signed for, such as `eu-north-1`; needed unless an AWS queue URL's host names it."
       },
@@ -86,6 +101,9 @@ defmodule Alternera.Plugins.Sqs.Source do
         label: "Access key id",
         type: :string,
         required: true,
+        trim: true,
+        min_length: 1,
+        max_length: Sqs.max_access_key_id(),
         description: "The access key id that signs the calls, often `{{AWS_ACCESS_KEY_ID}}`."
       },
       %{
@@ -93,93 +111,106 @@ defmodule Alternera.Plugins.Sqs.Source do
         label: "Secret access key",
         type: :string,
         required: true,
+        trim: true,
+        min_length: 1,
         reveal: true,
         description:
-          "One tenant secret reference, `{{secret.AWS_SECRET_ACCESS_KEY}}`, revealed when the source opens to sign its calls; never sent."
+          "One tenant secret reference, `{{secret.AWS_SECRET_ACCESS_KEY}}`, revealed for each call to sign it; never sent."
+      },
+      %{
+        key: "session_token",
+        label: "Session token",
+        type: :string,
+        required: false,
+        trim: true,
+        reveal: true,
+        description:
+          "Temporary credentials' (STS, an assumed role) session token, one tenant secret reference, `{{secret.AWS_SESSION_TOKEN}}`, revealed for each call and sent in `X-Amz-Security-Token`; left out for long-term keys."
       }
     ]
   end
 
+  # The schema checks the types, the lengths and what is required
+  # (`Plugin.Settings.cast_schema/3`: a source has no Configuration step,
+  # so every required field is); this checks what it cannot say. As stored
+  # a setting may hold a tenant variable (`{{NAME}}`), checked when the
+  # source opens.
   @impl true
-  def source_init(settings) when is_map(settings) do
-    url = queue_url(Map.get(settings, "queue_url"))
+  def source_init(settings) do
+    schema = source_schema()
 
-    checks = [
-      url,
-      region(Map.get(settings, "region"), url),
-      access_key_id(Map.get(settings, "access_key_id")),
-      secret_access_key(Map.get(settings, "secret_access_key"))
-    ]
+    case Settings.cast_schema(schema, settings, configurable: []) do
+      {:ok, %Settings{values: values}} ->
+        case List.flatten([
+               queue_url(values["queue_url"]),
+               region(values["region"], values["queue_url"]),
+               secret_reference(values, "secret_access_key"),
+               secret_reference(values, "session_token")
+             ]) do
+          [] ->
+            {:ok,
+             %{
+               queue_url: values["queue_url"],
+               region: blank(values["region"]),
+               access_key_id: values["access_key_id"],
+               secret_access_key: values["secret_access_key"],
+               session_token: blank(values["session_token"])
+             }}
 
-    case for({:error, message} <- checks, do: message) do
-      [] ->
-        [{:ok, queue_url}, {:ok, region}, {:ok, access_key_id}, {:ok, secret}] = checks
+          errors ->
+            {:error, Enum.map(errors, &Settings.message(schema, &1))}
+        end
 
-        {:ok,
-         %{
-           queue_url: queue_url,
-           region: region,
-           access_key_id: access_key_id,
-           secret_access_key: secret
-         }}
-
-      messages ->
-        {:error, messages}
+      {:error, errors} ->
+        {:error, Enum.map(errors, &Settings.message(schema, &1))}
     end
   end
 
-  # As stored the URL may be a tenant variable, checked when it is filled.
-  defp queue_url(url) when is_binary(url) do
-    url = String.trim(url)
+  defp queue_url(url) do
+    if String.contains?(url, @variable) do
+      []
+    else
+      case Client.check_queue_url(url) do
+        {:ok, _url} -> []
+        {:error, message} -> SettingError.new(["queue_url"], message)
+      end
+    end
+  end
 
+  # Needed unless the URL names it: checked here only for a literal URL
+  # that is one; a refused URL has its own message, and one a variable
+  # fills is checked when the source opens.
+  defp region(region, url) when region in [nil, ""] do
     cond do
-      url == "" -> {:error, "queue_url is required: the queue's URL"}
-      String.contains?(url, @variable) -> {:ok, url}
-      true -> Client.check_queue_url(url)
+      String.contains?(url, @variable) ->
+        []
+
+      Client.check_queue_url(url) != {:ok, url} ->
+        []
+
+      Client.region_of(url) ->
+        []
+
+      true ->
+        SettingError.new(["region"], "region is required: #{URI.parse(url).host} names none")
     end
   end
 
-  defp queue_url(_url), do: {:error, "queue_url is required: the queue's URL"}
+  defp region(_region, _url), do: []
 
-  # Checked against the URL only when the URL is one, and a literal: a
-  # refused URL has its own message, one a variable fills is checked when
-  # the source opens.
-  defp region(region, url) when is_binary(region) and region != "",
-    do: if(String.trim(region) == "", do: region(nil, url), else: {:ok, String.trim(region)})
+  # The source contract has already refused anything but one secret
+  # reference in a `reveal: true` field; this says so in this source's
+  # words for a caller that does not go through it.
+  defp secret_reference(values, key) do
+    value = values[key]
 
-  defp region(region, _url) when not is_nil(region) and region != "",
-    do: {:error, "region is text, such as eu-north-1"}
-
-  defp region(_none, {:ok, queue_url}) do
-    cond do
-      String.contains?(queue_url, @variable) -> {:ok, nil}
-      Client.region_of(queue_url) -> {:ok, nil}
-      true -> {:error, "region is required: #{URI.parse(queue_url).host} names none"}
-    end
+    if value in [nil, ""] or Secret.reference?(value),
+      do: [],
+      else: SettingError.new([key], "#{key} is one tenant secret reference, {{secret.NAME}}")
   end
 
-  defp region(_none, _refused_url), do: {:ok, nil}
-
-  defp access_key_id(id) when is_binary(id) do
-    id = String.trim(id)
-
-    cond do
-      id == "" -> {:error, "access_key_id is required"}
-      byte_size(id) > Sqs.max_access_key_id() -> {:error, "access_key_id is too long"}
-      true -> {:ok, id}
-    end
-  end
-
-  defp access_key_id(_id), do: {:error, "access_key_id is required"}
-
-  # The contract has already refused anything but one secret reference.
-  defp secret_access_key(reference) when is_binary(reference) and reference != "",
-    do: {:ok, reference}
-
-  defp secret_access_key(_reference),
-    do:
-      {:error,
-       "secret_access_key is required: one tenant secret reference, {{secret.AWS_SECRET_ACCESS_KEY}}"}
+  defp blank(""), do: nil
+  defp blank(value), do: value
 
   @impl true
   def capabilities(_opts),
@@ -193,25 +224,45 @@ defmodule Alternera.Plugins.Sqs.Source do
   @impl true
   def open(opts, context) do
     with {:ok, queue_url} <- filled_url(opts.queue_url),
+         :ok <- filled(:access_key_id, opts.access_key_id),
+         :ok <- filled(:region, opts.region),
          {:ok, region} <- Client.settle_region(opts.region, queue_url),
-         {:ok, secret} <- Client.reveal_secret(context, opts.secret_access_key) do
-      {:ok,
-       %{
-         target: %{
+         target = %{
            queue_url: queue_url,
            region: region,
            access_key_id: opts.access_key_id,
-           secret: secret
+           secret_access_key: opts.secret_access_key,
+           session_token: opts.session_token
          },
-         context: context
-       }}
+         {:ok, _credentials} <- credentials(target, context) do
+      {:ok, %{target: target, context: context}}
     end
   end
 
   defp filled_url(url) do
-    case Client.check_queue_url(url) do
-      {:ok, url} -> {:ok, url}
-      {:error, message} -> {:error, "invalid_config", message}
+    with :ok <- filled(:queue_url, url) do
+      case Client.check_queue_url(url) do
+        {:ok, url} -> {:ok, url}
+        {:error, message} -> {:error, "invalid_config", message}
+      end
+    end
+  end
+
+  # A plain setting with its tenant variables filled in: one left as
+  # written names a variable the tenant does not have, and would be sent
+  # (or signed) as its text.
+  defp filled(key, value) do
+    if is_binary(value) and String.contains?(value, @variable),
+      do: {:error, "invalid_config", "#{key} holds a tenant variable that is not set"},
+      else: :ok
+  end
+
+  # The secret and any session token, revealed now: for each call, so a
+  # rotated one takes at once and the session holds no secret.
+  defp credentials(target, context) do
+    with {:ok, secret} <- Client.reveal_secret(context, target.secret_access_key),
+         {:ok, token} <- Client.reveal_token(context, target.session_token) do
+      {:ok, %{secret: secret, session_token: token}}
     end
   end
 
@@ -394,15 +445,17 @@ defmodule Alternera.Plugins.Sqs.Source do
 
   # One call: `{:ok, answer}`, the answer's JSON (nil when empty), or a failure.
   defp post(%{target: target, context: context}, action, fields, timeout_ms) do
-    request = Client.signed_request(action, fields, target)
+    with {:ok, credentials} <- credentials(target, context) do
+      request = Client.signed_request(action, fields, Map.merge(target, credentials))
 
-    context
-    |> Contract.call_context(timeout_ms)
-    |> Outbound.call(request,
-      as: {:proxy_user, context.proxy_user_id},
-      timeout_ms: timeout_ms,
-      redact_credentials?: true
-    )
-    |> Client.answer(action)
+      context
+      |> Contract.call_context(timeout_ms)
+      |> Outbound.call(request,
+        as: {:proxy_user, context.proxy_user_id},
+        timeout_ms: timeout_ms,
+        redact_credentials?: true
+      )
+      |> Client.answer(action)
+    end
   end
 end

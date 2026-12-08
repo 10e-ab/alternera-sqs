@@ -6,7 +6,8 @@ defmodule Alternera.Plugins.Sqs.Client do
   `X-Amz-Target: AmazonSQS.<Action>` and the queue URL in the JSON body:
 
     * send: `SendMessage` with `MessageBody`, `MessageAttributes`,
-      `MessageGroupId`, `MessageDeduplicationId` and `DelaySeconds`,
+      `MessageGroupId`, `MessageDeduplicationId` and `DelaySeconds`
+      (`delay_s`),
       answered with its `MessageId`;
     * receive: `ReceiveMessage` with `MaxNumberOfMessages`,
       `WaitTimeSeconds` and `VisibilityTimeout`, answered with
@@ -22,7 +23,9 @@ defmodule Alternera.Plugins.Sqs.Client do
   Each call is signed with AWS Signature Version 4 (`Sqs.SigV4`) over its
   `content-type`, `host`, `x-amz-date` and `x-amz-target` headers and its
   body, with the access key id and the secret the step reveals
-  (`Plugin.Secret.reveal/3`), and goes out through
+  (`Plugin.Secret.reveal/3`); with temporary credentials, the session token
+  the step reveals too goes in `x-amz-security-token`, signed with the
+  rest. It goes out through
   `Plugin.Provisional.Outbound` as the step's proxy user, its recording
   redacted. A forward pipeline of that proxy user that changes one of
   those headers or the body breaks the signature, and SQS answers `403`.
@@ -203,14 +206,14 @@ defmodule Alternera.Plugins.Sqs.Client do
       {:ok, response, more} ->
         summary =
           Map.merge(summary, %{
-            calls: calls_summary(calls ++ more),
+            calls: calls ++ more,
             outbound_us: outbound_us(calls ++ more)
           })
 
         settle_deletes(batch_outcome(response, outputs["messages"]), outputs, summary, record)
 
       {:error, type, message, more, status} ->
-        summary = %{summary | calls: calls_summary(calls ++ more)}
+        summary = %{summary | calls: calls ++ more}
         {:error, type, message, failure(summary, status)}
     end
   end
@@ -220,31 +223,56 @@ defmodule Alternera.Plugins.Sqs.Client do
 
   # A message SQS deleted is gone from the queue, so the step goes on with
   # every one it deleted, even when it refused some: failing would lose
-  # those. A refused one stays hidden until its visibility timeout runs
-  # out, then comes again. Only a batch it deleted none of fails the step.
-  defp settle_deletes({:ok, deleted, []}, outputs, summary, record),
+  # those. Deleted means named in `Successful`, as the source settles: one
+  # refused, or named neither way, stays hidden until its visibility
+  # timeout runs out, then comes again. Only a batch it deleted none of
+  # fails the step.
+  defp settle_deletes({:ok, deleted, [], 0}, outputs, summary, record),
     do:
       {:ok, [], Map.put(summary, :deleted, length(deleted)), %{outputs: outputs, record: record}}
 
-  defp settle_deletes({:ok, [], [first | _] = refused}, _outputs, summary, _record) do
+  defp settle_deletes({:ok, [], [first | _] = refused, _unnamed}, _outputs, summary, _record) do
     {:error, "sqs_failure",
      "SQS refused all #{length(refused)} deletes: #{first["Code"]}: #{first["Message"]}",
      failure(summary, summary.status)}
   end
 
-  defp settle_deletes({:ok, deleted, [first | _] = refused}, outputs, summary, record) do
+  defp settle_deletes({:ok, [], [], unnamed}, _outputs, summary, _record) do
+    {:error, "invalid_response",
+     "SQS's answer to the delete names none of the #{unnamed} deleted: they come again",
+     failure(summary, summary.status)}
+  end
+
+  defp settle_deletes({:ok, deleted, refused, unnamed}, outputs, summary, record) do
     Logger.warning(
-      "Amazon SQS step: SQS refused #{length(refused)} of #{length(refused) + length(deleted)} " <>
-        "deletes of #{summary.queue_url} (#{first["Code"]}: #{first["Message"]}); " <>
+      "Amazon SQS step: of #{length(outputs["messages"])} deletes of #{summary.queue_url} " <>
+        "SQS #{Enum.join(unsettled(refused, unnamed), " and ")}; " <>
         "the step goes on with the #{length(deleted)} it deleted, the rest come again"
     )
 
-    summary = Map.merge(summary, %{deleted: length(deleted), delete_refused: length(refused)})
+    summary =
+      summary
+      |> Map.put(:deleted, length(deleted))
+      |> put_count(:delete_refused, length(refused))
+      |> put_count(:delete_unconfirmed, unnamed)
+
     {:ok, [], summary, %{outputs: received_messages(deleted, outputs["status"]), record: record}}
   end
 
   defp settle_deletes({:error, type, message}, _outputs, summary, _record),
     do: {:error, type, message, failure(summary, summary.status)}
+
+  # What became of the deletes SQS did not confirm, naming only those it had.
+  defp unsettled([], unnamed), do: ["named #{unnamed} neither way"]
+
+  defp unsettled([first | _] = refused, 0),
+    do: ["refused #{length(refused)} (#{first["Code"]}: #{first["Message"]})"]
+
+  defp unsettled(refused, unnamed),
+    do: unsettled(refused, 0) ++ unsettled([], unnamed)
+
+  defp put_count(map, _key, 0), do: map
+  defp put_count(map, key, count), do: Map.put(map, key, count)
 
   defp failure(summary, status) do
     extra = %{calls: summary.calls, outbound_us: summary.outbound_us}
@@ -257,13 +285,11 @@ defmodule Alternera.Plugins.Sqs.Client do
       action: call.action,
       queue_url: call.queue_url,
       status: status,
-      calls: calls_summary(calls),
+      calls: calls,
       outbound_us: outbound_us(calls),
       fingerprint: fingerprint(call, opts)
     }
   end
-
-  defp calls_summary(calls), do: Enum.map(calls, &Map.delete(&1, :raw_time_us))
 
   defp outbound_us(calls), do: calls |> Enum.map(&Map.get(&1, :time_us, 0)) |> Enum.sum()
 
@@ -356,7 +382,7 @@ defmodule Alternera.Plugins.Sqs.Client do
           "MessageDeduplicationId",
           resolved(inputs, ["deduplication_id"], opts.deduplication_id)
         )
-        |> put_present("DelaySeconds", opts.delay_seconds)
+        |> put_present("DelaySeconds", opts.delay_s)
 
       {:ok, "SendMessage", fields}
     end
@@ -396,29 +422,23 @@ defmodule Alternera.Plugins.Sqs.Client do
 
   # A FIFO queue refuses a message's own delay (`fifo?/1`); a literal
   # queue URL was checked by `init/1`, one with a reference is here.
-  defp fifo_delay(queue_url, %{delay_seconds: delay}) when is_integer(delay) do
+  defp fifo_delay(queue_url, %{delay_s: delay}) when is_integer(delay) do
     if fifo?(queue_url),
       do:
         {:error, "invalid_config",
-         "delay_seconds: #{queue_name(queue_url)} is a FIFO queue, which takes a delay only as its own setting"},
+         "delay_s: #{queue_name(queue_url)} is a FIFO queue, which takes a delay only as its own setting"},
       else: :ok
   end
 
   defp fifo_delay(_queue_url, _opts), do: :ok
 
-  # `Map.get/2`: a pipeline compiled before releases took a delay embeds
-  # opts without the key, and still runs on its `visibility_timeout_s`.
-  defp release_visibility(inputs, opts) do
-    case Map.get(opts, :delay) do
-      nil ->
-        {:ok, opts.visibility_timeout_s}
+  defp release_visibility(_inputs, %{delay: nil} = opts), do: {:ok, opts.visibility_timeout_s}
 
-      _template ->
-        # The resolved value can hold message data, so the error names none.
-        case delay_seconds(Inputs.resolve(inputs, ["delay"])) do
-          {:ok, seconds} -> {:ok, seconds}
-          {:error, message} -> {:error, "invalid_config", message <> " when resolved"}
-        end
+  defp release_visibility(inputs, _opts) do
+    # The resolved value can hold message data, so the error names none.
+    case release_delay(Inputs.resolve(inputs, ["delay"])) do
+      {:ok, seconds} -> {:ok, seconds}
+      {:error, message} -> {:error, "invalid_config", message <> " when resolved"}
     end
   end
 
@@ -428,8 +448,8 @@ defmodule Alternera.Plugins.Sqs.Client do
   the editor's box and not the value. `Sqs.init/1` checks a literal one
   with it, the run one a template resolved to.
   """
-  @spec delay_seconds(String.t()) :: {:ok, non_neg_integer()} | {:error, String.t()}
-  def delay_seconds(text) when is_binary(text) do
+  @spec release_delay(String.t()) :: {:ok, non_neg_integer()} | {:error, String.t()}
+  def release_delay(text) when is_binary(text) do
     {min, max} = Sqs.range("visibility_timeout_s")
 
     case Integer.parse(String.trim(text)) do
@@ -552,13 +572,20 @@ defmodule Alternera.Plugins.Sqs.Client do
 
   ## Signing
 
-  # The access key id, resolved, and the secret, revealed; the region and
-  # the service the call is signed for.
+  # The access key id, resolved, and the secret and any session token,
+  # revealed; the region and the service the call is signed for.
   defp signer(inputs, opts, context, call) do
     with {:ok, access_key_id} <- access_key_id(inputs, opts),
-         {:ok, secret} <- secret(context, opts) do
+         {:ok, secret} <- secret(context, opts),
+         {:ok, token} <- reveal_token(context, opts.session_token) do
       {:ok,
-       %{access_key_id: access_key_id, secret: secret, region: call.region, service: @service}}
+       %{
+         access_key_id: access_key_id,
+         secret: secret,
+         session_token: token,
+         region: call.region,
+         service: @service
+       }}
     end
   end
 
@@ -587,25 +614,47 @@ defmodule Alternera.Plugins.Sqs.Client do
   """
   @spec reveal_secret(map(), String.t()) ::
           {:ok, Secret.t()} | {:error, String.t(), String.t()}
-  def reveal_secret(context, reference) do
-    case Secret.reveal(context, "secret_access_key", reference) do
-      {:ok, secret} ->
-        {:ok, secret}
+  def reveal_secret(context, reference),
+    do: reveal(context, "secret_access_key", "secret access key", reference)
 
-      {:error, message} ->
-        {:error, "auth_failed", "the secret access key could not be read: #{message}"}
+  @doc """
+  The session token `reference` names, revealed for `context` (whose
+  `reveal_keys` hold `session_token`), or `auth_failed`; nil for none.
+  """
+  @spec reveal_token(map(), String.t() | nil) ::
+          {:ok, Secret.t() | nil} | {:error, String.t(), String.t()}
+  def reveal_token(_context, nil), do: {:ok, nil}
+
+  def reveal_token(context, reference),
+    do: reveal(context, "session_token", "session token", reference)
+
+  defp reveal(context, key, label, reference) do
+    case Secret.reveal(context, key, reference) do
+      {:ok, secret} -> {:ok, secret}
+      {:error, message} -> {:error, "auth_failed", "the #{label} could not be read: #{message}"}
     end
   end
 
-  # The headers a call is sent with, signed now.
+  # The headers a call is sent with, signed now: the session token's
+  # among them when the credentials are temporary.
   defp signed_headers(call, signer) do
     amz_date = SigV4.amz_date(DateTime.utc_now())
 
-    headers = [
-      {"content-type", @content_type},
-      {"x-amz-date", amz_date},
-      {"x-amz-target", "AmazonSQS.#{call.action}"}
-    ]
+    sig_v4 = %{
+      access_key_id: signer.access_key_id,
+      secret_access_key: Secret.value(signer.secret),
+      session_token: if(signer.session_token, do: Secret.value(signer.session_token)),
+      region: signer.region,
+      service: signer.service,
+      amz_date: amz_date
+    }
+
+    headers =
+      [
+        {"content-type", @content_type},
+        {"x-amz-date", amz_date},
+        {"x-amz-target", "AmazonSQS.#{call.action}"}
+      ] ++ SigV4.token_headers(sig_v4)
 
     authorization =
       SigV4.authorization(
@@ -616,13 +665,7 @@ defmodule Alternera.Plugins.Sqs.Client do
           headers: [{"host", call.host} | headers],
           body: call.body
         },
-        %{
-          access_key_id: signer.access_key_id,
-          secret_access_key: Secret.value(signer.secret),
-          region: signer.region,
-          service: signer.service,
-          amz_date: amz_date
-        }
+        sig_v4
       )
 
     [{"authorization", authorization} | headers]
@@ -694,6 +737,8 @@ defmodule Alternera.Plugins.Sqs.Client do
   # location kind of no exchange part (`%{in: :templates}`), which
   # `of_call/4` counts as able to hold a stamped reference. The secret
   # access key is in none of them: it signs the call and is never sent.
+  # Nor is the session token: it is revealed, not a stamped reference, and
+  # goes in its header as its value.
   defp references(opts) do
     body_templates =
       [
@@ -715,7 +760,8 @@ defmodule Alternera.Plugins.Sqs.Client do
 
   @doc """
   The request for `action` with the JSON `fields` on `target`'s queue
-  (`%{queue_url:, region:, access_key_id:, secret:}`, the secret revealed),
+  (`%{queue_url:, region:, access_key_id:, secret:, session_token:}`, the
+  secret and the token, nil for none, revealed),
   signed now, as `Plugin.Provisional.Outbound.call/3` takes it. The queue
   URL goes into the body as every call's does. `Sqs.Source` calls it; a
   step builds its calls from its inputs (`run/3`).
@@ -728,6 +774,7 @@ defmodule Alternera.Plugins.Sqs.Client do
     signer = %{
       access_key_id: target.access_key_id,
       secret: target.secret,
+      session_token: target.session_token,
       region: target.region,
       service: @service
     }
@@ -879,25 +926,34 @@ defmodule Alternera.Plugins.Sqs.Client do
     end
   end
 
-  # `{:ok, deleted, refused}`: the messages SQS deleted, and the `Failed`
-  # entries it answered for the rest (an entry's `Id` is its message's
-  # place in the batch).
+  # `{:ok, deleted, refused, unnamed}`: the messages SQS deleted, named in
+  # `Successful` and not in `Failed`; the `Failed` entries it answered; and
+  # how many messages it named neither way. An entry's `Id` is its
+  # message's place in the batch, compared as text.
   defp batch_outcome(%{status: status, body: body}, _messages) when status not in 200..299,
     do: {:error, "http_status", "SQS answered the delete #{status}#{error_text(body)}"}
 
   defp batch_outcome(%{body: body}, messages) do
     case decode(body) do
-      {:ok, %{} = answer} ->
-        refused = failed_entries(answer)
-        refused_ids = MapSet.new(refused, & &1["Id"])
+      {:ok, answer} when is_map(answer) or is_nil(answer) ->
+        answer = answer || %{}
+        settled = batch_successes(answer)
+        failed = batch_failures(answer)
 
-        deleted =
+        {deleted, unnamed} =
           messages
           |> Enum.with_index()
-          |> Enum.reject(fn {_message, index} -> Integer.to_string(index) in refused_ids end)
-          |> Enum.map(&elem(&1, 0))
+          |> Enum.reduce({[], 0}, fn {message, index}, {deleted, unnamed} ->
+            id = Integer.to_string(index)
 
-        {:ok, deleted, refused}
+            cond do
+              Map.has_key?(failed, id) -> {deleted, unnamed}
+              MapSet.member?(settled, id) -> {[message | deleted], unnamed}
+              true -> {deleted, unnamed + 1}
+            end
+          end)
+
+        {:ok, Enum.reverse(deleted), failed_entries(answer), unnamed}
 
       {:ok, _other} ->
         {:error, "invalid_response", "SQS's answer to the delete is not an object"}
