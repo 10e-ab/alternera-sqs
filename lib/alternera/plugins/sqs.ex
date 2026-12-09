@@ -87,7 +87,7 @@ defmodule Alternera.Plugins.Sqs do
     guide: "../../../docs/guide.md",
     name: "Amazon SQS",
     description:
-      "Sends a message to an Amazon SQS queue, receives messages with a long poll, deletes or releases a received one, or reads the queue's counts. It is also the message source of a source trigger. Calls are signed (AWS Signature Version 4) with an access key and a tenant secret, and a session token for temporary credentials, as a proxy user.",
+      "Sends to an Amazon SQS queue, receives with a long poll, deletes or releases a received message, or reads the queue's counts; also a source trigger's message source. Calls are signed (SigV4) as a proxy user; a Configuration step may set the region and keys.",
     directional: true,
     stoppable: true,
     run_in_task: true,
@@ -441,7 +441,7 @@ defmodule Alternera.Plugins.Sqs do
         name: "messages",
         label: "Messages",
         description:
-          "The messages a receive got (empty when none): each with message_id, receipt_handle, body, json (a JSON body), attributes, system_attributes, receive_count",
+          "A receive's messages (empty when none), each with message_id, receipt_handle, body, json, attributes, system_attributes, receive_count",
         kind: :value,
         keyed?: false,
         default?: true
@@ -449,7 +449,7 @@ defmodule Alternera.Plugins.Sqs do
       %{
         name: "message",
         label: "First message",
-        description: "The first message a receive got, as in messages; nothing when none came",
+        description: "The first of messages; nothing when none came",
         kind: :value,
         keyed?: false,
         default?: false
@@ -457,7 +457,7 @@ defmodule Alternera.Plugins.Sqs do
       %{
         name: "count",
         label: "Count",
-        description: "How many messages a receive got",
+        description: "How many messages came",
         kind: :value,
         keyed?: false,
         default?: false
@@ -465,7 +465,7 @@ defmodule Alternera.Plugins.Sqs do
       %{
         name: "message_id",
         label: "Message id",
-        description: "The id SQS gave the message a send sent",
+        description: "The id SQS gave the sent message",
         kind: :value,
         keyed?: false,
         default?: false
@@ -489,7 +489,7 @@ defmodule Alternera.Plugins.Sqs do
       %{
         name: "delayed",
         label: "Delayed",
-        description: "Messages sent with a delay not yet over",
+        description: "Messages still delayed",
         kind: :value,
         keyed?: false,
         default?: false
@@ -606,15 +606,14 @@ defmodule Alternera.Plugins.Sqs do
         required: true,
         values: @operations,
         description:
-          "What the step does: `send` a message, `receive` messages (a long poll), `delete` or `release` (deliver again) a received one, or read the queue's `counts`."
+          "`send`, `receive` (a long poll), `delete` or `release` (deliver again) a received message, or the queue's `counts`."
       },
       %{
         key: "direction",
         type: :direction,
         allows: [:request, :response, :answer],
         required: true,
-        description:
-          "The side the step runs on; its section gives it: `answer` on an Implementation of own steps."
+        description: "The side the step runs on: `answer` on an Implementation of own steps."
       },
       %{
         key: "queue_url",
@@ -626,8 +625,7 @@ defmodule Alternera.Plugins.Sqs do
         role: :template,
         secrecy: :plain,
         template_label: "queue URL",
-        description:
-          "The queue's URL, `https://sqs.<region>.amazonaws.com/<account>/<queue>`. The call is a POST to its origin."
+        description: "The queue's URL, `https://sqs.<region>.amazonaws.com/<account>/<queue>`."
       },
       %{
         key: "region",
@@ -638,7 +636,7 @@ defmodule Alternera.Plugins.Sqs do
         secrecy: :plain,
         template_label: "region",
         description:
-          "The AWS region signed for, such as `eu-north-1`; needed unless an AWS queue URL's host names it. A Configuration step may set it."
+          "The AWS region signed for, such as `eu-north-1`; needed unless the queue URL's host names it."
       },
       %{
         key: "access_key_id",
@@ -649,8 +647,7 @@ defmodule Alternera.Plugins.Sqs do
         role: :template,
         secrecy: :plain,
         template_label: "access key id",
-        description:
-          "The access key id that signs the calls, often `{{AWS_ACCESS_KEY_ID}}`. A Configuration step may set it."
+        description: "The access key id that signs the calls, often `{{AWS_ACCESS_KEY_ID}}`."
       },
       %{
         key: "secret_access_key",
@@ -661,7 +658,7 @@ defmodule Alternera.Plugins.Sqs do
         secrecy: :secret,
         reveal: true,
         description:
-          "The secret access key as one tenant secret reference, `{{secret.AWS_SECRET_ACCESS_KEY}}`, never sent. A Configuration step may set it."
+          "The secret access key, a tenant secret such as `{{secret.AWS_SECRET_ACCESS_KEY}}`; never sent."
       },
       %{
         key: "session_token",
@@ -672,7 +669,7 @@ defmodule Alternera.Plugins.Sqs do
         secrecy: :secret,
         reveal: true,
         description:
-          "Temporary credentials' (STS, an assumed role) session token as one tenant secret reference, `{{secret.AWS_SESSION_TOKEN}}`, sent in `X-Amz-Security-Token` and signed; left out for long-term keys. A Configuration step may set it."
+          "Temporary credentials' session token, a tenant secret such as `{{secret.AWS_SESSION_TOKEN}}`."
       },
       %{
         key: "proxy_user_id",
@@ -684,7 +681,7 @@ defmodule Alternera.Plugins.Sqs do
       },
       Location.schema_field(
         "source",
-        "send: the message body's place (the side's body when left out); a value that is not text goes as JSON.",
+        "send: the body's place (the side's body when left out); a value that is not text goes as JSON.",
         required: false,
         role: :location
       ),
@@ -711,7 +708,7 @@ defmodule Alternera.Plugins.Sqs do
         secrecy: :plain,
         template_label: "deduplication id",
         description:
-          "send: a FIFO queue drops a repeat of this id within five minutes; left out, content-based deduplication hashes the body."
+          "send: a FIFO queue drops a repeat of this id for five minutes; left out, content-based deduplication hashes the body."
       },
       %{
         key: "delay_s",
@@ -737,7 +734,7 @@ defmodule Alternera.Plugins.Sqs do
               required: true,
               trim: true,
               max_length: @max_name,
-              description: "The attribute's name."
+              description: "Its name."
             },
             %{
               key: "value",
@@ -745,12 +742,11 @@ defmodule Alternera.Plugins.Sqs do
               required: true,
               role: :template,
               secrecy: :plain,
-              description: "The attribute's value, a template, sent as a String attribute."
+              description: "Its value, a template."
             }
           ]
         },
-        description:
-          "send: the message's attributes, at most #{@max_attributes}, each a String attribute."
+        description: "send: the message's String attributes, at most #{@max_attributes}."
       },
       %{
         key: "max_messages",
@@ -782,7 +778,7 @@ defmodule Alternera.Plugins.Sqs do
         required: false,
         range: @visibility_timeout_s,
         description:
-          "receive: how long each message stays hidden (the queue's setting when left out), covering its work and delete. release: until it comes again (default 0)."
+          "receive: how long each message stays hidden for its work and delete (the queue's own when blank). release: until it comes again (default 0)."
       },
       %{
         key: "when_empty",
@@ -792,7 +788,7 @@ defmodule Alternera.Plugins.Sqs do
         values: @when_empty,
         default: "return",
         description:
-          "receive: a poll that brought no message: `return` (default) ends the pipeline with nothing, an empty run to a trigger; `continue` goes on with none."
+          "receive, no message: `return` (default) ends the pipeline, an empty run to a trigger; `continue` goes on."
       },
       %{
         key: "delete",
@@ -802,7 +798,7 @@ defmodule Alternera.Plugins.Sqs do
         values: @delete_modes,
         default: "manual",
         description:
-          "receive: `manual` (default) leaves deleting to later steps, so a message whose work fails comes again; `immediate` deletes on arrival (at most once)."
+          "receive: `manual` (default) leaves it to later steps, so a failed message comes again; `immediate` deletes on arrival (at most once)."
       },
       %{
         key: "delay",
@@ -826,11 +822,11 @@ defmodule Alternera.Plugins.Sqs do
         secrecy: :plain,
         template_label: "receipt handle",
         description:
-          "delete, release (required): the message's handle, `${input.item.receipt_handle}` in a For each over a receive's messages."
+          "delete, release (required): the message's handle, such as `${input.item.receipt_handle}` in a For each."
       },
       Targets.schema_field(
         outputs(),
-        "Only the operation's own: receive `messages` (default), `message`, `count`; send `message_id`; counts `waiting`, `in_flight`, `delayed`; all `status`."
+        "The operation's own: receive `messages` (default), `message`, `count`; send `message_id`; counts `waiting`, `in_flight`, `delayed`; any `status`."
       )
     ]
   end
