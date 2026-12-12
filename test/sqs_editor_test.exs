@@ -14,7 +14,7 @@ defmodule Alternera.Plugins.SqsEditorTest do
     "direction" => "request",
     "access_key_id" => "AKIDEXAMPLE",
     "secret_access_key" => "{{secret.AWS_SECRET}}",
-    "proxy_user_id" => "0192f0c4-0000-7000-8000-000000000001"
+    "as_client_id" => "0192f0c4-0000-7000-8000-000000000001"
   }
 
   defp socket(settings) do
@@ -128,7 +128,7 @@ defmodule Alternera.Plugins.SqsEditorTest do
         setting_errors: Alternera.Plugin.Settings.errors(Sqs, settings),
         name_hints: %{},
         json_paths: %{},
-        granted_proxy_users: [],
+        granted_clients: [],
         steps_before: []
       )
     end
@@ -140,14 +140,14 @@ defmodule Alternera.Plugins.SqsEditorTest do
             @release
             | "operation" => "receive",
               "queue_url" => "orders",
-              "proxy_user_id" => "nobody"
+              "as_client_id" => "nobody"
           }
           |> Map.delete("receipt_handle")
         )
 
       assert html =~ ~s(id="p-sqs-queue-url-error")
       assert html =~ "is not a queue URL"
-      assert html =~ ~s(id="p-sqs-proxy-user-error")
+      assert html =~ ~s(id="p-sqs-client-error")
 
       html =
         render_editor(

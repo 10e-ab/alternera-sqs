@@ -26,8 +26,8 @@ defmodule Alternera.Plugins.Sqs.Client do
   (`Plugin.Secret.reveal/3`); with temporary credentials, the session token
   the step reveals too goes in `x-amz-security-token`, signed with the
   rest. It goes out through
-  `Plugin.Provisional.Outbound` as the step's proxy user, its recording
-  redacted. A forward pipeline of that proxy user that changes one of
+  `Plugin.Provisional.Outbound` as the step's client, its recording
+  redacted. A forward pipeline of that client that changes one of
   those headers or the body breaks the signature, and SQS answers `403`.
   The calls end `call_reserve_ms/1` before the step's own time, so a slow
   queue fails the step `timeout` with its call recorded rather than the
@@ -134,7 +134,7 @@ defmodule Alternera.Plugins.Sqs.Client do
         %{
           would_call: "#{call.action} #{call.queue_url}",
           operation: opts.operation,
-          as_proxy_user_id: opts.proxy_user_id,
+          as_client_id: opts.as_client_id,
           fingerprint: fingerprint(call, opts),
           call: %{method: "POST", url: call.url, action: call.action}
         }
@@ -556,7 +556,7 @@ defmodule Alternera.Plugins.Sqs.Client do
   @doc """
   The fingerprint of a resolved call: the operation, action, endpoint,
   body (a receive's wait time, which is cut to the time left, left out)
-  and proxy user, so a dry run and the real run of the same call agree.
+  and client, so a dry run and the real run of the same call agree.
   The date and the signature are not part of it.
   """
   @spec fingerprint(map(), map()) :: String.t()
@@ -566,7 +566,7 @@ defmodule Alternera.Plugins.Sqs.Client do
       call.action,
       Outbound.unstamp(call.url),
       Outbound.unstamp(call.fingerprint_body),
-      opts.proxy_user_id
+      opts.as_client_id
     ])
   end
 
@@ -693,7 +693,7 @@ defmodule Alternera.Plugins.Sqs.Client do
 
         result =
           Outbound.call(context, request,
-            as: {:proxy_user, opts.proxy_user_id},
+            as: {:client, opts.as_client_id},
             timeout_ms: left,
             redact_credentials?: true,
             references: references(opts)

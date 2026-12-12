@@ -9,8 +9,8 @@ temporary credentials (STS, an assumed role) add "session_token", one
 secret reference too ("{{secret.AWS_SESSION_TOKEN}}").
 "region" is taken from an AWS queue URL's host when left out and is needed
 for any other URL. These are usually set once by a configuration step's
-plugins key (plugins: {sqs: {...}}). "proxy_user_id" is a granted proxy
-user: the calls go out as that user.
+plugins key (plugins: {sqs: {...}}). "as_client_id" is a granted
+client: the calls go out as that client.
 
 send sends "source" (the side's body when left out) as one message, with
 "attributes" ([{name, value}], String attributes, at most 10), optional

@@ -12,8 +12,8 @@ runs. It works with any service that speaks SQS's JSON protocol.
 
 The package builds on the plugin SDK and the editor contract
 ([alternera-sdk](https://github.com/10e-ab/alternera-sdk)) and calls nothing
-of the proxy: the call goes through `Plugin.Provisional.Outbound` as a proxy
-user of the tenant, and the secret access key is a tenant secret revealed
+of the proxy: the call goes through `Plugin.Provisional.Outbound` as a
+client of the tenant, and the secret access key is a tenant secret revealed
 with `Plugin.Secret.reveal/3`. Alternera ships it: the proxy depends on it
 and lists `Alternera.Plugins.Sqs` among its shipped plugins.
 

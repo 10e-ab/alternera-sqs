@@ -1,7 +1,7 @@
 defmodule AlterneraPluginSqs.MixProject do
   use Mix.Project
 
-  @version "0.9.2"
+  @version "0.9.3"
   @source_url "https://github.com/10e-ab/alternera-sqs"
 
   def project do
@@ -30,8 +30,8 @@ defmodule AlterneraPluginSqs.MixProject do
   defp deps do
     [
       # 0.10.1: a lenient load skips a row settings_opts/1 refuses.
-      sdk(:alternera_plugin_sdk, "~> 0.10.1"),
-      sdk(:alternera_plugin_editor, "~> 0.10.0"),
+      sdk(:alternera_plugin_sdk, "~> 0.10.3"),
+      sdk(:alternera_plugin_editor, "~> 0.10.1"),
       {:jason, "~> 1.2"},
       {:ex_doc, "~> 0.34", only: :dev, runtime: false}
     ]

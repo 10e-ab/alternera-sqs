@@ -9,7 +9,7 @@ defmodule Alternera.Plugins.Sqs.Editor do
       never sees a key the new one does not take; Delete and Release start
       with the receipt handle of a For each's item
       (`${input.item.receipt_handle}`).
-    * **Queue URL** and **Proxy user** (`granted_proxy_users`).
+    * **Queue URL** and **Client** (`granted_clients`).
     * **Region**, **Access key id**, **Secret access key** and **Session
       token** (temporary credentials only): blank leaves them to a
       Configuration step (`Editor.ByMatch`); the secret and the token are
@@ -78,7 +78,7 @@ defmodule Alternera.Plugins.Sqs.Editor do
     "release-after" => {"delay", :seconds}
   }
 
-  @common ~w(direction queue_url region access_key_id secret_access_key session_token proxy_user_id targets)
+  @common ~w(direction queue_url region access_key_id secret_access_key session_token as_client_id targets)
   @item_receipt_handle "${input.item.receipt_handle}"
 
   @impl true
@@ -90,7 +90,7 @@ defmodule Alternera.Plugins.Sqs.Editor do
      |> assign_new(:json_paths, fn -> %{} end)
      |> assign_new(:name_hints, fn -> %{} end)
      |> assign_new(:steps_before, fn -> [] end)
-     |> assign_new(:granted_proxy_users, fn -> [] end)}
+     |> assign_new(:granted_clients, fn -> [] end)}
   end
 
   def handle_event("operation", %{"choice" => operation}, socket) do
@@ -141,8 +141,8 @@ defmodule Alternera.Plugins.Sqs.Editor do
       {:field, {_key, :seconds}} when is_binary(value) ->
         {:noreply, put_settings(socket, put_release_after(settings, value))}
 
-      {:proxy_user, _} when is_binary(value) ->
-        {:noreply, put_settings(socket, put_text(settings, "proxy_user_id", value))}
+      {:client, _} when is_binary(value) ->
+        {:noreply, put_settings(socket, put_text(settings, "as_client_id", value))}
 
       {:attribute, row, part} when is_binary(value) ->
         {:noreply, put_settings(socket, put_attribute(settings, row, part, value))}
@@ -223,8 +223,8 @@ defmodule Alternera.Plugins.Sqs.Editor do
   # What an input's name says it edits.
   defp field(name, prefix) do
     case String.replace_prefix(name, prefix <> "-sqs-", "") do
-      "proxy-user" ->
-        {:proxy_user, nil}
+      "client" ->
+        {:client, nil}
 
       "attribute-" <> rest ->
         with [row, part] when part in ["name", "value"] <- String.split(rest, "-", parts: 2),
@@ -324,7 +324,7 @@ defmodule Alternera.Plugins.Sqs.Editor do
   defp text(value) when is_binary(value), do: value
   defp text(value), do: to_string(value)
 
-  defp proxy_user_options(users, selected) do
+  defp client_options(users, selected) do
     options = Enum.map(users || [], &{&1.display_name, to_string(&1.id)})
 
     # A stored user no longer granted stays shown, so the save names it.
@@ -354,8 +354,7 @@ defmodule Alternera.Plugins.Sqs.Editor do
         attributes: Map.get(settings, "attributes", []),
         when_empty: Map.get(settings, "when_empty", "return"),
         delete: Map.get(settings, "delete", "manual"),
-        proxy_users:
-          proxy_user_options(assigns.granted_proxy_users, Map.get(settings, "proxy_user_id")),
+        clients: client_options(assigns.granted_clients, Map.get(settings, "as_client_id")),
         templates: TemplateSuggestions.for_step(assigns),
         location_hints:
           LocationPicker.hints(assigns.name_hints || %{}, assigns.json_paths || %{}),
@@ -517,39 +516,39 @@ defmodule Alternera.Plugins.Sqs.Editor do
 
         <div>
           <label
-            for={"#{@prefix}-sqs-proxy-user"}
+            for={"#{@prefix}-sqs-client"}
             class="block text-xs font-medium text-gray-700 dark:text-gray-300"
           >
-            Proxy user
+            Client
           </label>
           <select
-            id={"#{@prefix}-sqs-proxy-user"}
-            name={"#{@prefix}-sqs-proxy-user"}
+            id={"#{@prefix}-sqs-client"}
+            name={"#{@prefix}-sqs-client"}
             phx-change="change"
             phx-target={@myself}
             disabled={@read_only}
             class={[@select_class, "mt-1 w-full"]}
           >
-            <option value="">Choose a proxy user...</option>
-            {Phoenix.HTML.Form.options_for_select(@proxy_users, @values["proxy_user_id"])}
+            <option value="">Choose a client...</option>
+            {Phoenix.HTML.Form.options_for_select(@clients, @values["as_client_id"])}
           </select>
           <p
-            id={"#{@prefix}-sqs-proxy-user-help"}
+            id={"#{@prefix}-sqs-client-help"}
             class="mt-1 text-xs text-gray-500 dark:text-gray-300"
           >
-            The calls go out as this user. A forward pipeline of the user that changes their headers or body breaks the signature.
+            The calls go out as this client. A forward pipeline of the client that changes their headers or body breaks the signature.
           </p>
           <.field_error
-            id={"#{@prefix}-sqs-proxy-user-error"}
-            error={error_at(@setting_errors, ["proxy_user_id"])}
+            id={"#{@prefix}-sqs-client-error"}
+            error={error_at(@setting_errors, ["as_client_id"])}
           />
           <p
-            :if={@granted_proxy_users == []}
-            id={"#{@prefix}-sqs-no-proxy-users"}
+            :if={@granted_clients == []}
+            id={"#{@prefix}-sqs-no-clients"}
             role="note"
             class="mt-1 text-xs text-amber-700 dark:text-amber-300"
           >
-            No proxy user may be acted as yet: a tenant admin grants "Pipelines may act as this user" on a proxy user (Tenant → Proxy users).
+            No client may be acted as yet: a tenant admin grants "Pipelines may act as this client" on a client (Tenant → Clients).
           </p>
         </div>
 

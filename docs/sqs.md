@@ -58,8 +58,8 @@ next call reads. The queue URL, the receipt handle, the FIFO ids and
 the attributes' values take `${…}` templates, never a secret: they go
 into the message, which the queue keeps and hands to every consumer.
 
-The calls go out as the **Proxy user** (`proxy_user_id`): one of the
-tenant's, active, with **Pipelines may act as this user** granted, as for
+The calls go out as the **Client** (`as_client_id`): one of the
+tenant's, active, with **Pipelines may act as this client** granted, as for
 a [Request](plugin-request.md#the-call-goes-through-the-forward-side)
 step. Each call is an exchange of its own, recorded under the step's
 exchange, its `Authorization` header shown as `[REDACTED]`; a session
@@ -69,8 +69,8 @@ receive brought included; only a credential field (such as `password`
 or `access_token`) is masked, and the tenant's own
 [redaction](recording.md#redaction) applies on top. The signature
 covers the call's `Content-Type`, `Host`, `X-Amz-Date` and
-`X-Amz-Target` headers and its body, so a forward pipeline of that proxy
-user that changes any of them makes SQS refuse the call with `403`, as
+`X-Amz-Target` headers and its body, so a forward pipeline of that
+client that changes any of them makes SQS refuse the call with `403`, as
 does a message body that holds a secret reference.
 
 ## Sending
@@ -92,7 +92,7 @@ as JSON.
   configuration:
     operation: send
     queue_url: https://sqs.eu-north-1.amazonaws.com/123456789012/orders
-    proxy_user_id: "0192f0c4-…"
+    as_client_id: "0192f0c4-…"
     attributes:
       - name: source
         value: ${path.shop}
@@ -166,7 +166,7 @@ before:
     configuration:
       operation: receive
       queue_url: https://sqs.eu-north-1.amazonaws.com/123456789012/orders
-      proxy_user_id: "0192f0c4-…"
+      as_client_id: "0192f0c4-…"
       max_messages: 5
   - id: each
     type: for_each
@@ -182,7 +182,7 @@ before:
         configuration:
           method: POST
           url: https://erp.example.com/orders
-          proxy_user_id: "0192f0c4-…"
+          as_client_id: "0192f0c4-…"
           source:
             in: input
             name: item
@@ -192,7 +192,7 @@ before:
         configuration:
           operation: delete
           queue_url: https://sqs.eu-north-1.amazonaws.com/123456789012/orders
-          proxy_user_id: "0192f0c4-…"
+          as_client_id: "0192f0c4-…"
           receipt_handle: ${input.item.receipt_handle}
 ```
 
@@ -234,7 +234,7 @@ and the session token are read again for every call, so renewed ones
 take at once; the access key id is read when the trigger opens the
 source, so credentials whose key id changes take when the trigger is
 saved again, or paused and resumed. The calls
-go out as the trigger's proxy user. A poll asks for at most ten
+go out as the trigger's client. A poll asks for at most ten
 messages, waits up to 20 seconds for the first (less where the
 trigger's **Long poll wait** says, in whole seconds), and hides each for the
 trigger's hold. SQS keeps a message hidden for at most 12 hours, more
@@ -261,10 +261,10 @@ otherwise. With **Record runs** on, each run is recorded with the
 message's body, as a proxied request is, under the tenant's recording and
 redaction settings.
 
-The trigger's calls to SQS count towards its proxy user's
+The trigger's calls to SQS count towards its client's
 [usage plan](usage-plans.md), at the forward door, as the runs do: an idle
 consumer's long polls are three a minute, about 4,320 a day, and each
-message adds its run and its delete. Give the proxy user no plan, or one
+message adds its run and its delete. Give the client no plan, or one
 whose quota and rate leave room for them: a poll the plan refuses counts
 as a failed poll, and the consumer backs off.
 

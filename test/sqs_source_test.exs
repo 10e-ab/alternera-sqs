@@ -213,7 +213,7 @@ defmodule Alternera.Plugins.SqsSourceTest do
   end
 
   describe "receive/4" do
-    test "asks for the free slots, the wait and the hold in seconds, signed, as the proxy user" do
+    test "asks for the free slots, the wait and the hold in seconds, signed, as the client" do
       session = open(fn _action, _call -> answer(200, %{}) end)
       assert Source.receive(session, 4, 20_000, 30_001) == {:ok, []}
 
@@ -233,7 +233,7 @@ defmodule Alternera.Plugins.SqsSourceTest do
       assert {_name, "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/" <> _} =
                List.keyfind(call.headers, "authorization", 0)
 
-      assert opts[:as] == {:proxy_user, context.proxy_user_id}
+      assert opts[:as] == {:client, context.as_client_id}
       assert opts[:redact_credentials?] == true
       assert opts[:timeout_ms] == 25_000
     end

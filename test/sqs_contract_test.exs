@@ -36,7 +36,7 @@ defmodule Alternera.Plugins.SqsContractTest do
         "queue_url" => @queue,
         "access_key_id" => "AKIDEXAMPLE",
         "secret_access_key" => "{{secret.AWS_SECRET}}",
-        "proxy_user_id" => @user
+        "as_client_id" => @user
       },
       more
     )
@@ -49,14 +49,14 @@ defmodule Alternera.Plugins.SqsContractTest do
         "queue_url" => "https://sqs.eu-north-1.amazonaws.com/123456789012/orders",
         "access_key_id" => "{{AWS_ACCESS_KEY_ID}}",
         "secret_access_key" => "{{secret.AWS_SECRET}}",
-        "proxy_user_id" => "0192f0c4-0000-7000-8000-000000000001",
+        "as_client_id" => "0192f0c4-0000-7000-8000-000000000001",
         "direction" => "request",
         "attributes" => [%{"name" => "source", "value" => "${method}"}]
       },
       %{
         "operation" => "receive",
         "queue_url" => "https://sqs.eu-north-1.amazonaws.com/123456789012/orders",
-        "proxy_user_id" => "0192f0c4-0000-7000-8000-000000000001",
+        "as_client_id" => "0192f0c4-0000-7000-8000-000000000001",
         "direction" => "request",
         "max_messages" => 5,
         "targets" => [%{"output" => "messages", "to" => %{"in" => "vars", "name" => "msgs"}}]
@@ -64,14 +64,14 @@ defmodule Alternera.Plugins.SqsContractTest do
       %{
         "operation" => "delete",
         "queue_url" => "https://sqs.eu-north-1.amazonaws.com/123456789012/orders",
-        "proxy_user_id" => "0192f0c4-0000-7000-8000-000000000001",
+        "as_client_id" => "0192f0c4-0000-7000-8000-000000000001",
         "direction" => "request",
         "receipt_handle" => "${input.item.receipt_handle}"
       },
       %{
         "operation" => "counts",
         "queue_url" => "https://sqs.eu-north-1.amazonaws.com/123456789012/orders",
-        "proxy_user_id" => "0192f0c4-0000-7000-8000-000000000001",
+        "as_client_id" => "0192f0c4-0000-7000-8000-000000000001",
         "direction" => "request",
         "targets" => [%{"output" => "waiting", "to" => %{"in" => "vars", "name" => "waiting"}}]
       }
@@ -161,7 +161,7 @@ defmodule Alternera.Plugins.SqsContractTest do
           "queue_url" => "orders",
           "max_messages" => 11,
           "attributes" => [%{"name" => "a", "value" => "1"}],
-          "proxy_user_id" => "nobody",
+          "as_client_id" => "nobody",
           "targets" => [%{"output" => "waiting", "to" => %{"in" => "vars", "name" => "w"}}]
         })
 
@@ -174,7 +174,7 @@ defmodule Alternera.Plugins.SqsContractTest do
       assert Enum.map(Settings.errors(Sqs, settings), & &1.key) == [
                ["attributes"],
                ["queue_url"],
-               ["proxy_user_id"],
+               ["as_client_id"],
                ["targets", 0, "output"]
              ]
 
@@ -311,7 +311,7 @@ defmodule Alternera.Plugins.SqsContractTest do
       assert_received {:called, call, opts}
       assert call.method == "POST"
       assert call.url == @endpoint
-      assert opts[:as] == {:proxy_user, @user}
+      assert opts[:as] == {:client, @user}
       assert opts[:redact_credentials?] == true
       assert header(call, "content-type") == "application/x-amz-json-1.0"
       assert header(call, "x-amz-target") == "AmazonSQS.SendMessage"

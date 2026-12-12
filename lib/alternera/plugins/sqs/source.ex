@@ -48,7 +48,7 @@ defmodule Alternera.Plugins.Sqs.Source do
   attributes as text; a Binary one is left out.
 
   Every call goes through `Plugin.Provisional.Outbound` as the trigger's
-  proxy user, its `Authorization` redacted, as a step's does. The trigger's
+  client, its `Authorization` redacted, as a step's does. The trigger's
   `record_source_calls` says which the proxy records; `empty_receive?/2`
   tells it a receive that brought nothing.
   """
@@ -451,7 +451,7 @@ defmodule Alternera.Plugins.Sqs.Source do
       context
       |> Contract.call_context(timeout_ms)
       |> Outbound.call(request,
-        as: {:proxy_user, context.proxy_user_id},
+        as: {:client, context.as_client_id},
         timeout_ms: timeout_ms,
         redact_credentials?: true
       )

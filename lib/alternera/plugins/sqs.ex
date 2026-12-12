@@ -29,7 +29,7 @@ defmodule Alternera.Plugins.Sqs do
         "queue_url" => "https://sqs.eu-north-1.amazonaws.com/123456789012/orders",
         "access_key_id" => "{{AWS_ACCESS_KEY_ID}}",
         "secret_access_key" => "{{secret.AWS_SECRET_ACCESS_KEY}}",
-        "proxy_user_id" => "0192…",
+        "as_client_id" => "0192…",
         "max_messages" => 5}
 
   A queue is consumed by a source trigger (`Pipelines.Trigger`, mode
@@ -45,7 +45,7 @@ defmodule Alternera.Plugins.Sqs do
   its JSON body (`AmazonSQS.<Action>` in `X-Amz-Target`), signed with AWS
   Signature Version 4 (`Sqs.SigV4`) for the service `sqs` in `region`
   (taken from an AWS queue URL's host when left out). It goes to the
-  forward side as the proxy user `proxy_user_id` names
+  forward side as the client `as_client_id` names
   (`Plugin.Provisional.Outbound`), as a Request step's does, and is
   recorded as an exchange of its own under the step's, its
   `Authorization` redacted.
@@ -87,7 +87,7 @@ defmodule Alternera.Plugins.Sqs do
     guide: "../../../docs/guide.md",
     name: "Amazon SQS",
     description:
-      "Sends to an Amazon SQS queue, receives with a long poll, deletes or releases a received message, or reads the queue's counts; also a source trigger's message source. Calls are signed (SigV4) as a proxy user; a Configuration step may set the region and keys.",
+      "Sends to an Amazon SQS queue, receives with a long poll, deletes or releases a received message, or reads the queue's counts; also a source trigger's message source. Calls are signed (SigV4) as a client; a Configuration step may set the region and keys.",
     directional: true,
     stoppable: true,
     run_in_task: true,
@@ -111,7 +111,7 @@ defmodule Alternera.Plugins.Sqs do
   @when_empty ~w(return continue)
   @delete_modes ~w(manual immediate)
 
-  @common ~w(operation direction queue_url region access_key_id secret_access_key session_token proxy_user_id targets)
+  @common ~w(operation direction queue_url region access_key_id secret_access_key session_token as_client_id targets)
   @by_operation %{
     "send" => ~w(source message_group_id deduplication_id delay_s attributes),
     "receive" => ~w(max_messages wait_time_s visibility_timeout_s when_empty delete),
@@ -148,7 +148,7 @@ defmodule Alternera.Plugins.Sqs do
   @spec max_access_key_id() :: pos_integer()
   def max_access_key_id, do: @max_access_key_id
 
-  # A proxy user's id: a UUID in its hyphenated form, either case.
+  # A client's id: a UUID in its hyphenated form, either case.
   @uuid ~r/\A[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\z/
   @region ~r/\A[a-z0-9][a-z0-9-]{0,62}\z/
 
@@ -195,7 +195,7 @@ defmodule Alternera.Plugins.Sqs do
   def settings_rules, do: [{:at_most_one, ["visibility_timeout_s", "delay"]}]
 
   # What no schema says: which keys each operation takes, the shapes of a
-  # literal queue URL, region, secret reference and proxy user, what a
+  # literal queue URL, region, secret reference and client, what a
   # FIFO queue refuses, a literal release delay, the attribute rows the
   # editor left blank or named twice, and To rows of the operation's own
   # outputs. Every error is keyed at its field.
@@ -211,7 +211,7 @@ defmodule Alternera.Plugins.Sqs do
         region(values["region"]),
         secret_reference(values, "secret_access_key"),
         secret_reference(values, "session_token"),
-        proxy_user(values["proxy_user_id"]),
+        as_client(values["as_client_id"]),
         receipt_handle(values, operation),
         delay(values["delay"], operation),
         fifo_delay(values, operation),
@@ -234,7 +234,7 @@ defmodule Alternera.Plugins.Sqs do
       access_key_id: blank(values["access_key_id"]),
       secret_access_key: blank(values["secret_access_key"]),
       session_token: blank(values["session_token"]),
-      proxy_user_id: String.downcase(values["proxy_user_id"]),
+      as_client_id: String.downcase(values["as_client_id"]),
       targets: settings.targets || []
     })
   end
@@ -324,10 +324,10 @@ defmodule Alternera.Plugins.Sqs do
         )
   end
 
-  defp proxy_user(id) do
+  defp as_client(id) do
     if is_binary(id) and Regex.match?(@uuid, id),
       do: [],
-      else: SettingError.new(["proxy_user_id"], "proxy_user_id is not a proxy user's id")
+      else: SettingError.new(["as_client_id"], "as_client_id is not a client's id")
   end
 
   defp receipt_handle(values, operation) when operation in ["delete", "release"] do
@@ -672,12 +672,12 @@ defmodule Alternera.Plugins.Sqs do
           "Temporary credentials' session token, a tenant secret such as `{{secret.AWS_SESSION_TOKEN}}`."
       },
       %{
-        key: "proxy_user_id",
+        key: "as_client_id",
         configurable: false,
         type: :string,
         required: true,
         trim: true,
-        description: "The calls' proxy user: active, granted \"Pipelines may act as this user\"."
+        description: "The calls' client: active, granted \"Pipelines may act as this client\"."
       },
       Location.schema_field(
         "source",
