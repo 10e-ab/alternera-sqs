@@ -73,7 +73,7 @@ defmodule Alternera.Plugins.SqsElasticMqTest do
         "region" => "elasticmq",
         "access_key_id" => "x",
         "secret_access_key" => "{{secret.SQS_SECRET}}",
-        "proxy_user_id" => @user
+        "as_client_id" => @user
       },
       more
     )

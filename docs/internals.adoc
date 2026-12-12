@@ -49,7 +49,7 @@ resolved; so is a literal `region`, a secret reference
 queue's refusal of `delay_s`, the receipt handle a delete or release
 needs, and the attribute rows (a blank one the editor just added is left
 out, one with a value and no name or a name given twice refused).
-`proxy_user_id` is a UUID, the proxy user the call goes out
+`as_client_id` is a UUID, the client the call goes out
 as. The numeric fields are checked against `range/1`: `max_messages` 1
 to 10, `wait_time_s` 0 to 20, `visibility_timeout_s` 0 to 43200,
 `delay_s` 0 to 900, SQS's own limits. A send without `source` reads
@@ -83,7 +83,7 @@ only, so a recorded call shows the token header as sent.
 
 `call/3` defers while the step is provisional, returns
 `Client.would_call/3` on a dry run (`would_call` as `"<Action>
-<queue URL>"`, `as_proxy_user_id`, `fingerprint`, `call`; nothing is
+<queue URL>"`, `as_client_id`, `fingerprint`, `call`; nothing is
 sent), and otherwise `Client.run/3`: build the call, sign it, send it,
 settle the answer. Every call is `POST /` to the queue URL's origin with
 `Content-Type: application/x-amz-json-1.0`, `X-Amz-Target:
@@ -132,13 +132,13 @@ own), `x-amz-date` and `x-amz-target` headers (and
 `x-amz-security-token` with a session token) and the body for
 the service `sqs`, as the AWS SigV4 test suite's vectors check
 (`sig_v4_test.exs`). The `host` header is signed but not set: the call's
-URL gives it. A forward pipeline of the proxy user that changes a signed
+URL gives it. A forward pipeline of the client that changes a signed
 header or the body, or a stamped secret reference that
 `Provisional.Outbound` replaces in the body on the wire, breaks the
 signature, and SQS answers `403`.
 
-The call goes through `Provisional.Outbound.call/3` as `{:proxy_user,
-proxy_user_id}`, with `redact_credentials?: true` so the recorded call
+The call goes through `Provisional.Outbound.call/3` as `{:client,
+as_client_id}`, with `redact_credentials?: true` so the recorded call
 shows `[REDACTED]` in place of the `Authorization` header, and the time
 the step has left less `call_reserve_ms/1` (500 ms, or a tenth of what is
 left when that is less). The answer's body is read whole (`Body.wrap/1`,
@@ -183,7 +183,7 @@ The summary carries `operation`, `action`, `queue_url`, `status`,
 `calls`, `outbound_us` and `fingerprint`; `record` is built only when the
 step is played from the preview, and leaves out `Authorization` and
 `X-Amz-Date`. The fingerprint is the operation, action, endpoint, body
-without `WaitTimeSeconds` and proxy user, so a played receive matches the
+without `WaitTimeSeconds` and client, so a played receive matches the
 step whatever time it had left, and the date and signature, which change
 on every call, are not part of it. The step has no consumer loop of its
 own: a continuous trigger runs its pipeline again as soon as a run ends,
@@ -214,7 +214,7 @@ one takes at the next call; the access key id was filled at open, so
 temporary credentials whose key id changes take when the trigger is
 reopened. It opens no connection, so `close/2` has nothing to do. Its
 calls go through the same `Outbound.call/3` as the step's, as the
-context's proxy user with `redact_credentials?: true`, built and read by
+context's client with `redact_credentials?: true`, built and read by
 `Client.signed_request/3` and `Client.answer/2`:
 
 * `receive/4` is `ReceiveMessage` with `MaxNumberOfMessages` at most 10,
@@ -267,9 +267,9 @@ body, `{}` or an empty `Messages` (`Client.raw_messages/1` answers
 `{:ok, []}`). Any other answer, one that is not JSON among them, is
 recorded.
 
-`PluginRegistry.proxy_user_plugin_ids/0` lists every plugin whose schema
-has a `proxy_user_id` field, so `ValidateSections`, `Exporter` and
-`Importer` check, name and re-point this step's proxy user as they do a
+`PluginRegistry.as_client_plugin_ids/0` lists every plugin whose schema
+has an `as_client_id` field, so `ValidateSections`, `Exporter` and
+`Importer` check, name and re-point this step's client as they do a
 Request step's.
 
 The package's tests check the signer against the vectors, the contract
